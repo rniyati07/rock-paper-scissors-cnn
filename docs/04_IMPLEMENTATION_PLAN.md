@@ -89,6 +89,7 @@ The critical path is the reviewed environment → validated inventory → EDA an
 - **Verification and traceability** · Accumulate one confusion matrix over the entire validation split or compute from all aligned predictions and labels. Derive F1 per class as `2TP / (2TP + FP + FN)` in fixed order and take the unweighted mean with documented zero-division handling. Never average independently computed batch F1 scores. Verify full manifest coverage, including a partial last batch, and check that macro F1 identifies the saved checkpoint. FR-05, FR-07, NFR-01, NFR-03 · AC-02, AC-04, AC-05.
 - **Self-directed reflection** · Why is the mean of per-batch F1 values generally different from corpus-level macro F1? What does the gap between training and validation curves suggest?
 - **Exit and approval** · Team accepts a completed baseline with recoverable artifacts and auditable validation evidence. Preserve failed or interrupted attempts in the run log.
+- **Recorded outcome** · Phase 6 closed with owner approval after the Phase 6 portions of TP-08 and TP-14–TP-16 passed. The verified baseline is `baseline-001` at epoch 12. Phase 7 awaits separate approval. [Phase 6 execution evidence](05_TEST_PLAN.md#phase-6-execution-evidence)
 
 ## Phase 7 — Validation and error analysis
 

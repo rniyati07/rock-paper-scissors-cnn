@@ -2,7 +2,7 @@
 
 This learning project will train a custom convolutional neural network to classify a still image of one hand as **Rock**, **Paper**, or **Scissors**. It follows the full deep learning workflow so students can explain how data quality, CNN architecture, and evaluation choices affect the result.
 
-**Status** · Phases 1–5 are closed. The approved untrained CNN has 176,859 trainable parameters and passed local CPU serialization with a maximum score difference of 0.0. Phase 6 awaits separate approval. [Phase 5 evidence](docs/05_TEST_PLAN.md#phase-5-execution-evidence)
+**Status** · Phases 1–6 are closed. The trained baseline `baseline-001` selected epoch 12 with validation macro F1 of **0.987804** and passed local CPU portability. Phase 7 awaits separate approval. [Phase 6 evidence](docs/05_TEST_PLAN.md#phase-6-execution-evidence)
 
 ## Scope and learning outcomes
 
@@ -204,11 +204,41 @@ $audit = 'artifacts/data/phase4/b5fc922ce16bb57bf33a90859a18e8d17cc37b4f294955b4
 
 Expect JSON with 176,859 parameters, input `[null,96,144,3]`, output `[null,3]`, and a CPU reload difference of at most `1e-6`. The command writes `summary.txt` with the layer dimensions and counts, `smoke.json` with the frozen identities and measurements, and `untrained.keras` for serialization evidence. Share the Pytest summary and the two text evidence files for Phase 5 review. The model artifact is untrained.
 
+### Phase 6 owner execution
+
+Use the repository root in PowerShell, the existing `.venv313`, and the approved Phase 4 staging ZIP beside its audit. Follow the steps in order. [Experiment plan](docs/07_EXPERIMENT_PLAN.md) · [Experiment log](docs/08_EXPERIMENT_LOG.md)
+
+**1. Run local verification before training.** These tests use small fixtures and temporary files. Expect exit code zero and a passing Pytest summary covering epoch recovery, whole-validation metrics, and bundle integrity.
+
+```powershell
+$py = '.\.venv313\Scripts\python.exe'
+& $py -m pytest tests/test_train.py tests/test_evaluate.py tests/test_artifacts.py -q
+```
+
+**2. Prepare the source ZIP.** The local command in `src/rps/train.py` checks the frozen baseline identities and prepares the source files for Colab. It prints the ZIP hashes and writes `phase6-source.zip` and `input-audit.json` under `artifacts/model/phase6/input/`. A fresh output directory is required for a new preparation attempt.
+
+```powershell
+$audit = 'artifacts/data/phase4/b5fc922ce16bb57bf33a90859a18e8d17cc37b4f294955b4b63ca4d96a50cacb/staging/abcf3bf9f3172fe6101775e151d47b342657f27f2d59afd788172abc315a8e9e/staging-audit.json'
+& $py -m src.rps.train prepare --config configs/baseline.json --stage-audit $audit --output-dir artifacts/model/phase6/input
+```
+
+**3. Execute the training notebook in hosted Colab.** Open [02_colab_train.ipynb](notebooks/02_colab_train.ipynb) in a Python 3.13 GPU runtime. Upload the source ZIP and the approved `phase4-stage.zip` to `/content/`. Run each cell in order. Enter the two expected hashes from the input audit, install and verify the notebook's exact pins, mount Drive, and choose a unique run ID such as `baseline-001`. Start with mode `new`. Expect verification of 1,531 training and 329 validation rows before any training, then 15 epoch reports with finite metrics. The notebook displays the learning curves and the selected epoch.
+
+The persistent directory is `/content/drive/MyDrive/rps-cnn/phase6/<run-id>/`. It contains the completed epoch records and checkpoints, `history.csv`, `learning-curves.png`, `recovery.json`, and `run.json`. After an interruption, use the same ID and mode `resume` following the notebook setup. The command verifies saved weights and optimizer state. If there is no recoverable completed epoch, retain that attempt and use a fresh run ID. Run one instance per ID.
+
+**4. Download and verify the export.** Use the hosted ZIP filename and digest printed in the notebook. Save the ZIP under `artifacts/model/phase6/imports/`. The command in `src/rps/artifacts.py` verifies the archive and its contents, reloads the trained `best.keras` on local CPU, and compares scores on the bundled validation reference. The example uses the default export name for `baseline-001`. Substitute the actual filename for a different ID or recovered export.
+
+```powershell
+$exportHash = Read-Host 'Paste the export ZIP SHA-256 printed in Colab'
+& $py -m src.rps.artifacts verify-cpu --bundle artifacts/model/phase6/imports/baseline-001-export.zip --expected-sha256 $exportHash
+```
+
+Expect exit code zero, matching top-class indices, and a maximum absolute score difference at most `1e-5`. The verifier saves `local-verification.json` beside the ZIP. Share the Pytest summary, Colab run record, learning curves, and local verification report for the Phase 6 evidence review.
+
 ### Later phases
 
 | Section | Details will be added when verified |
 | --- | --- |
-| Training | Phase 6 will document the Colab entry point, filtered inputs, run configuration, and export. |
 | Evaluation | Phase 9 will add the final evaluation procedure and link the recorded results. |
 | Inference | Phase 10 will add CLI and Gradio launch commands and supported input limits. |
 
