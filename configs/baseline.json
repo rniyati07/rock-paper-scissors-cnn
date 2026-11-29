@@ -1,0 +1,25 @@
+{
+  "input_shape": [96, 144, 3],
+  "class_mapping": {"rock": 0, "paper": 1, "scissors": 2},
+  "split_sha256": "e0d83c574e797be7f714c095cfe209816a98708ccab670f429b83d21697abb10",
+  "contract_sha256": "d8a84720ee9d18bef96fafee413d0b2918270d006a5c23ee239c1e0aa74b11fa",
+  "stage_archive_sha256": "8444345adb899708b13a05d0095cc4c8364abf3c479a8990b9fdc53f53f2b4d9",
+  "seed": 42,
+  "architecture": {
+    "filters": [16, 24, 32],
+    "dense_units": 24,
+    "trainable_parameters": 176859
+  },
+  "training": {
+    "augmentation": false,
+    "batch_size": 32,
+    "epochs": 15,
+    "loss": "sparse_categorical_crossentropy",
+    "from_logits": false,
+    "optimizer": {"name": "adam", "learning_rate": 0.001, "beta_1": 0.9, "beta_2": 0.999, "epsilon": 1e-7},
+    "metric": "sparse_categorical_accuracy",
+    "validation_selection_metric": "macro_f1",
+    "early_stopping": false,
+    "learning_rate_schedule": null
+  }
+}

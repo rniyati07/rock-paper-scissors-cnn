@@ -193,3 +193,14 @@ Seed `42` produced the frozen split version `b5fc922ce16bb57bf33a90859a18e8d17cc
 The first owner-run suite reported 13 passed, 8 Windows path-length setup errors, and 802 warnings. After the file I/O and AutoGraph changes, the Phase 4 suite reported **22 passed in 24.21 s** and the inventory and EDA regression suite reported **26 passed in 8.13 s**. The owner reported Colab exit code 0. The initial upload checksum mismatch cleared after the upload finished. Installing the already-pinned Pillow 13.0.0 resolved the hosted version mismatch. The successful report records Python 3.13.16, TensorFlow 2.21.0, Keras 3.13.2, NumPy 2.4.6, and Pillow 13.0.0.
 
 **Limits.** Capture-session identity remains unknown, so the group and hash audits leave residual capture-related leakage risk. Cross-runtime parity covers one training image on CPU. The reserved test images remain local for the approved final evaluation.
+
+## Phase 5 execution evidence
+
+**Phase 5 closed** · TP-12 and TP-13 met the acceptance criteria. The owner supplied the execution results and approved closure conditional on evidence validation. Phase 6 awaits separate approval.
+
+| Check | Status | Observed evidence |
+| --- | --- | --- |
+| TP-12 · CNN contract | Passed | The saved summary matched the approved layer sequence, shapes, and 176,859 trainable parameters. The CPU smoke report recorded float32 signatures `[B,96,144,3]` and `[B,3]`, seed-42 initialization repeatability, finite probabilities summing to 1.00000006 within `1e-6`, and finite sparse loss of 1.0518961. The split, preprocessing contract, archive, and training-reference identities matched Phase 4. The owner-run tests additionally covered batches of 1 and 3 and rejection of invalid shapes or mappings. |
+| TP-13 · Serializability | Passed | The saved CPU smoke report records unchanged signatures and top-class index 2 and a maximum absolute reload difference of **0.0** against `1e-6`. The local `untrained.keras` SHA-256 matched `smoke.json` and the archive configuration shows the approved layer sequence. |
+
+The owner-run `pytest tests/test_model.py -q` reported **6 passed in 32.93 s** with 10 non-blocking Keras/NumPy deprecation warnings. The saved evidence is in `artifacts/model/phase5/`. The `untrained.keras` SHA-256 is `1a0ecc9b4ec83ae8abf895c8a07bea03d4b55ebd4bc719e86dbd093fc84924cc`. The smoke used Python 3.13.3, TensorFlow 2.21.0, Keras 3.13.2, and NumPy 2.4.6 on local CPU. The parity evidence covers one fixed training reference in the same runtime. [Owner execution](../README.md#phase-5-owner-execution)

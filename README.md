@@ -2,7 +2,7 @@
 
 This learning project will train a custom convolutional neural network to classify a still image of one hand as **Rock**, **Paper**, or **Scissors**. It follows the full deep learning workflow so students can explain how data quality, CNN architecture, and evaluation choices affect the result.
 
-**Status** · Phases 1–4 are closed. The frozen split contains 1,531 training, 329 validation, and 328 test images. The approved 96 × 144 RGB preprocessing contract passed local–Colab parity. Phase 5 awaits separate approval. [Phase 4 evidence](docs/05_TEST_PLAN.md#phase-4-execution-evidence)
+**Status** · Phases 1–5 are closed. The approved untrained CNN has 176,859 trainable parameters and passed local CPU serialization with a maximum score difference of 0.0. Phase 6 awaits separate approval. [Phase 5 evidence](docs/05_TEST_PLAN.md#phase-5-execution-evidence)
 
 ## Scope and learning outcomes
 
@@ -183,6 +183,26 @@ print((directory / "colab-verification.json").read_text())
 ```
 
 The verifier checks compatibility, file membership, and hashes before tensor comparison. A successful report includes `"status": "passed"`, the split and contract hashes, the development sample ID, runtime, counts, tensor shape and dtype, and maximum absolute difference on the normalized scale (at most `1e-5`). Download `/content/rps-phase4/colab-verification.json` and save it next to the local staging audit. If execution stops, share the error and completed steps. For phase review, provide the Pytest summary, aggregate split audit, approved preview observations and contract hash, staging audit, and Colab result.
+
+### Phase 5 owner execution
+
+Use PowerShell from the repository root with `.venv313` and the saved Phase 4 staging audit and ZIP in the same directory. The model consumes the normalized Phase 4 tensor directly. [Model design](docs/06_MODEL_DESIGN.md) · [Baseline configuration](configs/baseline.json)
+
+**1. Run the model tests.** `tests/test_model.py` uses synthetic tensors and Pytest's temporary directory for its untrained reload check. Expect six passing checks and exit code zero.
+
+```powershell
+$py = '.\.venv313\Scripts\python.exe'
+& $py -m pytest tests/test_model.py -q
+```
+
+**2. Record the local CPU smoke evidence.** The smoke command in `src/rps/model.py` verifies and reads the fixed training-reference tensor from the Phase 4 bundle. Choose a new output directory for each attempt that produces evidence.
+
+```powershell
+$audit = 'artifacts/data/phase4/b5fc922ce16bb57bf33a90859a18e8d17cc37b4f294955b4b63ca4d96a50cacb/staging/abcf3bf9f3172fe6101775e151d47b342657f27f2d59afd788172abc315a8e9e/staging-audit.json'
+& $py -m src.rps.model smoke --config configs/baseline.json --stage-audit $audit --output-dir artifacts/model/phase5
+```
+
+Expect JSON with 176,859 parameters, input `[null,96,144,3]`, output `[null,3]`, and a CPU reload difference of at most `1e-6`. The command writes `summary.txt` with the layer dimensions and counts, `smoke.json` with the frozen identities and measurements, and `untrained.keras` for serialization evidence. Share the Pytest summary and the two text evidence files for Phase 5 review. The model artifact is untrained.
 
 ### Later phases
 

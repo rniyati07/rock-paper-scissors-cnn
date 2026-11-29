@@ -75,10 +75,11 @@ The critical path is the reviewed environment → validated inventory → EDA an
 
 - **Objective and entry** · Design and implement a small, untrained baseline locally after the data contract is approved. Learn convolution, receptive fields, pooling, softmax, loss, and parameter counts.
 - **Ordered work** · Draft the baseline design using the TRD’s candidate stack. Trace spatial shapes and parameter count, select a compact configuration that fits the inputs and expected resources, then implement a straightforward model builder. Record provisional optimizer and loss choices and check the three-output contract with a local forward pass.
-- **Files and deliverables** · `docs/06_MODEL_DESIGN.md`, `src/rps/model.py`, `configs/baseline.yaml`, and `tests/test_model.py`. Deliver a reviewed shape and parameter summary and an untrained baseline ready for Colab.
+- **Files and deliverables** · `docs/06_MODEL_DESIGN.md`, `src/rps/model.py`, `configs/baseline.json`, and `tests/test_model.py`. The owner approved JSON to match the existing data configuration format. Deliver a reviewed shape and parameter summary and an untrained baseline ready for Colab.
 - **Verification and traceability** · Check output shape, class ordering assumptions, finite scores and loss, and save/reload behavior. Review how the architecture supports the learning objectives. FR-04, FR-05, NFR-02, NFR-03 · AC-02, AC-05.
 - **Self-directed reflection** · How do pooling and the dense head affect the number of parameters? Why does sparse categorical cross-entropy fit integer class IDs?
 - **Exit and approval** · Team approves the model design, agreed training budget, and model contract before full training begins.
+- **Recorded outcome** · The owner approved Phase 5 closure after TP-12 and TP-13 met their acceptance criteria. The 15-epoch baseline budget is approved. Phase 6 awaits separate approval. [Phase 5 execution evidence](05_TEST_PLAN.md#phase-5-execution-evidence)
 
 ## Phase 6 — Baseline model training
 
