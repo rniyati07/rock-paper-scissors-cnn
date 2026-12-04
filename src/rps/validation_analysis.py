@@ -2,6 +2,7 @@
 
 import csv
 from importlib.metadata import version
+from io import BytesIO
 import math
 from pathlib import Path
 import platform
@@ -17,7 +18,7 @@ from .artifacts import (
     PARITY_TOLERANCE, validation_inputs,
 )
 from .dataset import CLASSES, filesystem_path, sha256_file, write_csv
-from .evaluate import collect_validation, independent_metrics
+from .evaluate import collect_validation, independent_metrics, metric_agreement
 from .phase4 import PACKAGES, digest, json_bytes, load_json
 from .preprocessing import make_dataset, preprocess
 from .validation_diagnostics import prepare_diagnostics, score_diagnostics
@@ -38,26 +39,9 @@ SOURCES = (
 
 def reconcile_metrics(metrics, independent, colab):
     """Separate metric implementation agreement from the cross-runtime replay."""
-    deltas = [
-        abs(metrics[key] - independent[key])
-        for key in ("accuracy", "macro_precision", "macro_recall", "macro_f1")
-    ]
-    for label in CLASSES:
-        deltas.extend(
-            abs(metrics["per_class"][label][key] - independent["per_class"][label][key])
-            for key in ("precision", "recall", "f1")
-        )
     colab_delta = abs(metrics["macro_f1"] - colab["macro_f1"])
     return {
-        "independent_max_abs_delta": max(deltas),
-        "independent_tolerance": METRIC_TOLERANCE,
-        "independent_passed": (
-            max(deltas) <= METRIC_TOLERANCE
-            and metrics["count"] == independent["count"]
-            and metrics["confusion_matrix"] == independent["confusion_matrix"]
-            and all(metrics["per_class"][label]["support"] == independent["per_class"][label]["support"]
-                    for label in CLASSES)
-        ),
+        **metric_agreement(metrics, independent, tolerance=METRIC_TOLERANCE),
         "colab_macro_f1_abs_delta": colab_delta,
         "colab_macro_f1_tolerance": COLAB_MACRO_F1_TOLERANCE,
         "colab_macro_f1_passed": colab_delta <= COLAB_MACRO_F1_TOLERANCE,
@@ -113,12 +97,12 @@ def _fixed_reference(reference, predictions):
     }
 
 
-def _save_confusion(path, matrix):
+def _save_confusion(path, matrix, *, split_label="Validation"):
     figure = Figure(figsize=(6.5, 5), layout="constrained")
     axes = figure.subplots()
     heatmap = axes.imshow(matrix, cmap="Blues")
     axes.set(xticks=range(3), yticks=range(3), xticklabels=CLASSES, yticklabels=CLASSES,
-             xlabel="Predicted class", ylabel="True class", title="Validation confusion matrix")
+             xlabel="Predicted class", ylabel="True class", title=f"{split_label} confusion matrix")
     figure.colorbar(heatmap, ax=axes, label="Images")
     threshold = max(map(max, matrix)) / 2
     for row, counts in enumerate(matrix):
@@ -128,12 +112,11 @@ def _save_confusion(path, matrix):
     figure.savefig(path, dpi=150)
 
 
-def _save_errors(output, predictions, rows, image_root, contract):
+def _save_errors(output, predictions, images, contract, *, split_label="validation"):
     errors = sorted(
         (row for row in predictions if row["true_class"] != row["predicted_class"]),
         key=lambda row: (row["true_class"], row["predicted_class"], row["image_id"]),
     )
-    paths = {row["image_id"]: image_root / row["relative_path"] for row in rows}
     files = []
     page_size = 12
     starts = range(0, max(1, len(errors)), page_size)
@@ -142,7 +125,7 @@ def _save_errors(output, predictions, rows, image_root, contract):
         height = math.ceil(max(1, len(records)) / 3)
         figure = Figure(figsize=(12, 2.6 * height + 0.4), layout="constrained")
         axes = figure.subplots(height, 3, squeeze=False).ravel()
-        figure.suptitle(f"Misclassified validation images ({len(errors)} total)")
+        figure.suptitle(f"Misclassified {split_label} images ({len(errors)} total)")
         for axis in axes:
             axis.axis("off")
         if not records:
@@ -151,7 +134,8 @@ def _save_errors(output, predictions, rows, image_root, contract):
             image_id = record["image_id"]
             true_class = record["true_class"]
             predicted_class = record["predicted_class"]
-            axis.imshow(preprocess(paths[image_id], contract).numpy())
+            source = images[image_id]
+            axis.imshow(preprocess(BytesIO(source) if isinstance(source, bytes) else source, contract).numpy())
             axis.set_title(
                 f"{true_class} → {predicted_class}   {image_id[:12]}\n"
                 f"True score {record[f'score_{true_class}']:.3f}   "
@@ -204,7 +188,8 @@ def run_validation(baseline_zip, stage_zip, output_dir, repo_root):
             {"class": label} | metrics["per_class"][label] for label in CLASSES
         ], ("class", "precision", "recall", "f1", "support"))
         _save_confusion(output / "confusion-matrix.png", metrics["confusion_matrix"])
-        galleries = _save_errors(output, predictions, rows, image_root, contract)
+        images = {row["image_id"]: image_root / row["relative_path"] for row in rows}
+        galleries = _save_errors(output, predictions, images, contract)
         shutil.copyfile(curves_path, output / "learning-curves.png")
         predictions_hash = sha256_file(output / "predictions.csv")
         diagnostic_identity = identity | {"predictions_sha256": predictions_hash}

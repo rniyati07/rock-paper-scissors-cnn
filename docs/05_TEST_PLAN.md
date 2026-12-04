@@ -240,7 +240,7 @@ The diagnostic sample is small and drawn from the frozen validation set. Capture
 
 ## Phase 8 verification
 
-**Phase 8 closed** · TP-18 and TP-19 passed on December 4, 2026. The owner approved the audited selection of `baseline-001` epoch 12 and the evaluation protocol. The existing approval loader verified the published record against the reviewed selection and frozen export. Phase 9 awaits separate authorization. [Experiment log](08_EXPERIMENT_LOG.md#phase-8-registered-attempts) · [Experiment protocol](07_EXPERIMENT_PLAN.md#phase-8-controlled-comparisons)
+**Phase 8 closed** · TP-18 and TP-19 passed on December 4, 2026. The owner approved the audited selection of `baseline-001` epoch 12 and the evaluation protocol. The existing approval loader verified the published record against the reviewed selection and frozen export. Reserve access requires separate authorization. [Experiment log](08_EXPERIMENT_LOG.md#phase-8-registered-attempts) · [Experiment protocol](07_EXPERIMENT_PLAN.md#phase-8-controlled-comparisons)
 
 | Check | Status | Observed evidence |
 | --- | --- | --- |
@@ -262,3 +262,21 @@ Evidence is under `artifacts/model/phase8/comparison/`. The reviewed `selection.
 | Same-runtime repeatability and interface parity | Exact top class and `≤ 1e-6` maximum absolute difference between corresponding unrounded class scores. | Compare identical image bytes with the same artifact, mapping and shared predictor before display rounding. Include PNG, JPG, JPEG and EXIF orientation in interface verification. |
 
 Development evidence supported these values at sign-off. Phase 9 evaluates held-out performance and Phase 10 verifies interface parity. [Experiment log](08_EXPERIMENT_LOG.md#phase-8-registered-attempts)
+
+## Phase 9 verification
+
+**Phase 9 closed · TP-20 technical verification passed.** On December 4, 2026, the owner accepted the held-out evidence and approved closure with two unmet quality targets. The authorized Windows CPU run exited 0 and reported `verification_status: passed` and `targets_passed: false`. Accuracy and macro F1 remain below their approved 0.97 floors. [Owner execution guide](../README.md#phase-9-owner-execution) · [Final report](10_FINAL_REPORT.md)
+
+The owner reported **120 passed, 1 skipped, 20 warnings in 11.93 s**, with zero failures. The suite's sole skip condition is the optional Phase 1 hosted artifact reload when `RPS_COLAB_SMOKE_DIR` is unset, as prescribed for the Phase 9 regression run.
+
+| TP-20 check | Status | Verified evidence |
+| --- | --- | --- |
+| Gate and input integrity | Passed | The pinned TP-19 approval and selection, export, epoch-12 checkpoint, archive, split, contract, preprocessing source, and class mapping matched. Approval preceded reserve access. The independent audit matched all 328 image hashes and the approved development stage hash. |
+| Coverage and metric reconciliation | Passed | All 328 unique predictions matched the test manifest in order, with supports 109 Rock, 107 Paper, and 112 Scissors. Confusion counts and supports matched exactly. The largest independent metric delta was `1.1102230246251565e-16` against `1e-12`. |
+| Accuracy and macro F1 | Missed both floors | Accuracy was **316/328 (96.3415%)** and macro F1 **0.963545**. Both floors were 0.97. |
+| Class recall | Passed | Rock **95.4128%**, Paper **98.1308%**, Scissors **95.5357%** against 94% for each. |
+| Latency and repeatability | Passed | The panel matched the first 10 validation IDs per class. On Intel Core i5-1335U, the 90 timed batch-one calls gave **8.4507 ms** median and **9.4056 ms** nearest-rank p95 against 50 ms and 100 ms. Repeated top classes matched exactly and the maximum score delta was **0.0** against `1e-6`. |
+| Portability and artifact size | Passed | Windows CPU loaded the **176,859**-parameter, **2,167,673**-byte checkpoint. The fixed Colab CPU reference matched the top class with maximum score delta **1.1920928955078125e-7** against `1e-5`. All 329 validation results reconciled to the archived confusion counts with macro F1 delta **0.0** against `1e-6`. Phase 10 owns interface parity. |
+| Evidence and interpretation | Complete | Independently verified all 12 files listed in `completed.json`. Visually checked the labeled confusion matrix, archived learning curves with epoch 12 marked, and all 12 errors. The final report records observed patterns, limits, and the target misses. |
+
+The closure review rehashed the completion record and all 12 files in `artifacts/model/phase9/baseline-001-epoch12/`. The completion record SHA-256 is `bbbac3bd7d8e6e2f76e23806a6733c31f1351f138b6febc593b80f8c02a0b7f2`. The frozen checkpoint and recorded targets matched TP-19. Phase 10 awaits separate authorization. Any test-informed changes require a new approved evaluation plan.

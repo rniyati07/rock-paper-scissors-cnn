@@ -554,12 +554,15 @@ def _selection_identities(selection):
     return identities
 
 
-def load_pretest_approval(approval_path, selection_path, observed_identities):
+def load_pretest_approval(approval_path, selection_path, observed_identities, *, expected_sha256=None):
     """Require the human sign-off and verify observed identities before reserve access."""
     approval_path = filesystem_path(approval_path)
     if not approval_path.is_file():
         raise ValueError("Pre-test approval is missing")
-    approval = _object(approval_path.read_bytes(), "pre-test approval")
+    approval_raw = approval_path.read_bytes()
+    if expected_sha256 is not None and digest(approval_raw) != expected_sha256:
+        raise ValueError("Pre-test approval checksum mismatch")
+    approval = _object(approval_raw, "pre-test approval")
     if (approval.get("schema_version") != 1 or approval.get("status") != "approved"
             or not isinstance(approval.get("approval_ref"), str) or not approval["approval_ref"].strip()
             or not isinstance(approval.get("approved_at"), str)):

@@ -1,4 +1,4 @@
-"""Evaluate the ordered validation split and rank completed epochs."""
+"""Evaluate ordered splits and rank completed training epochs."""
 
 from fractions import Fraction
 
@@ -16,7 +16,7 @@ def _labels(values):
     labels = np.asarray(values)
     if (labels.ndim != 1 or not np.issubdtype(labels.dtype, np.integer)
             or np.any((labels < 0) | (labels >= CLASS_COUNT))):
-        raise ValueError("Validation labels must be a vector of integer class IDs in [0, 2]")
+        raise ValueError("Labels must be a vector of integer class IDs in [0, 2]")
     return labels
 
 
@@ -42,19 +42,24 @@ def evaluate_validation(model, dataset, expected_labels):
     Rows are true classes and columns are predicted classes in frozen ID order.
     ``expected_labels`` contains the validation labels in manifest order.
     """
-    return _evaluate_validation(model, dataset, expected_labels)
+    return _evaluate(model, dataset, expected_labels)
 
 
 def collect_validation(model, dataset, expected_labels):
     """Return the full-split metrics and aligned, unrounded scores from one pass."""
+    return collect_scores(model, dataset, expected_labels, split_name="Validation")
+
+
+def collect_scores(model, dataset, expected_labels, *, split_name):
+    """Score already verified batches once and retain scores in manifest order."""
     batches = []
-    metrics = _evaluate_validation(model, dataset, expected_labels, batches)
+    metrics = _evaluate(model, dataset, expected_labels, batches, split_name=split_name)
     return metrics, np.concatenate(batches, axis=0)
 
 
-def _evaluate_validation(model, dataset, expected_labels, score_batches=None):
+def _evaluate(model, dataset, expected_labels, score_batches=None, *, split_name="Validation"):
     if np.asarray(expected_labels).size == 0:
-        raise ValueError("Expected validation labels are empty")
+        raise ValueError(f"{split_name} expected labels are empty")
     expected = _labels(expected_labels)
     confusion = np.zeros((CLASS_COUNT, CLASS_COUNT), dtype=np.int64)
     loss_total = 0.0
@@ -64,9 +69,9 @@ def _evaluate_validation(model, dataset, expected_labels, score_batches=None):
         labels = _labels(batch_labels)
         end = count + len(labels)
         if len(inputs) != len(labels) or end > len(expected):
-            raise ValueError("Validation sample count does not match expected labels")
+            raise ValueError(f"{split_name} sample count does not match expected labels")
         if not np.array_equal(labels, expected[count:end]):
-            raise ValueError(f"Validation label order differs from the manifest at batch offset {count}")
+            raise ValueError(f"{split_name} label order differs from the manifest at batch offset {count}")
         scores = checked_scores(model, inputs)
         if score_batches is not None:
             score_batches.append(scores)
@@ -75,7 +80,7 @@ def _evaluate_validation(model, dataset, expected_labels, score_batches=None):
         loss_total -= float(np.log(np.clip(true_scores, epsilon, 1 - epsilon)).sum())
         count = end
     if count != len(expected):
-        raise ValueError(f"Validation sample count is {count}, expected {len(expected)}")
+        raise ValueError(f"{split_name} sample count is {count}, expected {len(expected)}")
 
     per_class = {}
     for name, (true_positives, support, predicted) in zip(CLASS_NAMES, _class_counts(confusion), strict=True):
@@ -131,6 +136,27 @@ def independent_metrics(labels, scores):
         "macro_f1": float(np.mean([metrics["f1"] for metrics in per_class.values()])),
         "confusion_matrix": confusion,
         "per_class": per_class,
+    }
+
+
+def metric_agreement(metrics, independent, *, tolerance):
+    """Compare classification metrics and require exact confusion and support counts."""
+    deltas = [abs(metrics[key] - independent[key])
+              for key in ("accuracy", "macro_precision", "macro_recall", "macro_f1")]
+    for label in CLASS_NAMES:
+        deltas.extend(abs(metrics["per_class"][label][key] - independent["per_class"][label][key])
+                      for key in ("precision", "recall", "f1"))
+    maximum = max(deltas)
+    return {
+        "independent_max_abs_delta": maximum,
+        "independent_tolerance": tolerance,
+        "independent_passed": (
+            maximum <= tolerance
+            and metrics["count"] == independent["count"]
+            and metrics["confusion_matrix"] == independent["confusion_matrix"]
+            and all(metrics["per_class"][label]["support"] == independent["per_class"][label]["support"]
+                    for label in CLASS_NAMES)
+        ),
     }
 
 

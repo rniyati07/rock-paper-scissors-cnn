@@ -2,7 +2,7 @@
 
 This learning project will train a custom convolutional neural network to classify a still image of one hand as **Rock**, **Paper**, or **Scissors**. It follows the full deep learning workflow so students can explain how data quality, CNN architecture, and evaluation choices affect the result.
 
-**Status** · Phases 1–8 are closed. TP-19 approved the frozen `baseline-001` epoch-12 checkpoint and evaluation protocol after the model ranked first at **0.987804** validation macro F1. Phase 9 requires separate authorization. [Phase 8 verification](docs/05_TEST_PLAN.md#phase-8-verification)
+**Status** · Phases 1–9 are closed. TP-20 technical verification passed for frozen `baseline-001` epoch 12. The owner accepted the evaluation with held-out accuracy of **96.3415%** and macro F1 of **0.963545**, both below their approved 0.97 floors. All class recall and latency targets were met. Phase 10 awaits separate authorization. [Phase 9 verification](docs/05_TEST_PLAN.md#phase-9-verification)
 
 ## Scope and learning outcomes
 
@@ -320,11 +320,51 @@ $pretestApproval = Read-Host 'Enter the owner pre-test approval reference'
 & $py -m src.rps.phase8 freeze --selection "$p8/comparison/selection.json" --expected-sha256 $selectionHash --approval-ref $pretestApproval --out "$p8/pretest-approval.json"
 ```
 
+### Phase 9 owner execution
+
+The authorized first run and owner-approved closure were recorded on December 4, 2026. Its published evidence is under `artifacts/model/phase9/baseline-001-epoch12/`. Use the notebook's read-only review cells for this run. [Final report](docs/10_FINAL_REPORT.md)
+
+Use Windows PowerShell at the repository root with the pinned `.venv313` environment on the approved Intel Core i5-1335U CPU. The evaluator uses the TP-19 approval, reviewed selection, original baseline export, approved Phase 4 development ZIP, and the local frozen data and Phase 4 records. [TP-20](docs/05_TEST_PLAN.md#phase-9-verification)
+
+**1. Run the fixture checks and regression suite.** Phase 9 tests build temporary approvals, manifests, PNGs, and outputs. The Phase 1 hosted smoke input is optional. Unset its environment variable for this run to keep the suite local to its fixtures and repository source. Expect zero exit status and retain the actual summary.
+
+```powershell
+$py = '.\.venv313\Scripts\python.exe'
+Remove-Item Env:RPS_COLAB_SMOKE_DIR -ErrorAction SilentlyContinue
+& $py -B -m pytest -q
+```
+
+**2. Evaluate once after separate approval for reserve access.** Use the command below or the opt-in run cell in [04_final_evaluation.ipynb](notebooks/04_final_evaluation.ipynb) with the **Python 3.13 (RPS CNN)** kernel. Enter the reference to the separate authorization. The evaluator records this operator-supplied reference and independently verifies the pinned TP-19 record, frozen identities, and CPU portability before it reads the split manifest or opens test images. It scores all 328 images using the frozen preprocessing. Latency and repeatability use the approved validation panel.
+
+```powershell
+$py = '.\.venv313\Scripts\python.exe'
+$p8 = 'artifacts/model/phase8'
+$stage = 'artifacts/data/phase4/b5fc922ce16bb57bf33a90859a18e8d17cc37b4f294955b4b63ca4d96a50cacb/staging/abcf3bf9f3172fe6101775e151d47b342657f27f2d59afd788172abc315a8e9e/phase4-stage.zip'
+$out = 'artifacts/model/phase9/baseline-001-epoch12'
+$reserveApproval = Read-Host 'Enter the separate owner approval reference for reserve access'
+& $py -B -m src.rps.final_evaluation run `
+  --approval "$p8/pretest-approval.json" --selection "$p8/comparison/selection.json" `
+  --bundle 'artifacts/model/phase6/imports/baseline-001-export.zip' `
+  --stage $stage --out $out --authorization-ref $reserveApproval
+```
+
+The CLI prints a JSON summary and writes `completed.json` with evidence checksums when verification passes. `targets_passed` and the individual checks report actual quality and latency outcomes independently of the execution status. A verified run with a target miss still exits zero so its results can be reviewed. An integrity or verification failure exits nonzero and records `failure.json` when the attempt directory is writable.
+
+| Evidence | Files under the attempt directory |
+| --- | --- |
+| Gate, data, runtime and CPU checks | `reserve-start.json`, `input-verification.json`, `development-verification.json`, `benchmark.json` |
+| Held-out predictions and reconciled metrics | `predictions.csv`, `metrics.json`, `per-class.csv` |
+| History, figures, and report | `history.csv`, `learning-curves.png`, `confusion-matrix.png`, `misclassifications*.png`, `evaluation-report.md` |
+| Published completion record | `completed.json` |
+
+**3. Review saved evidence.** Open the notebook with the execution switch left off. Verify that all reported hashes match, 328 rows reconcile to 109 Rock, 107 Paper, and 112 Scissors, and all TP-20 checks are accounted for. Review the gallery and record visible patterns and uncertainty. Share the Pytest summary, aggregate metrics, target outcomes, and observations for closure review. Keep per-image evidence and notebook outputs local.
+
+**Interruption recovery.** Preserve the attempt directory. If `completed.json` exists, use it to verify and review the saved run. If completion and `reserve-start.json` are both absent, the evaluator had not reached reserve access. After diagnosing the issue, choose an unused attempt directory. If `reserve-start.json` exists without completion, preserve the partial evidence and review the failure with the owner before deciding whether an explicitly authorized retry is warranted. The evaluator never resumes or replaces an existing attempt.
+
 ### Later phases
 
 | Section | Details will be added when verified |
 | --- | --- |
-| Evaluation | Phase 9 will add the final evaluation procedure and link the recorded results. |
 | Inference | Phase 10 will add CLI and Gradio launch commands and supported input limits. |
 
 Reproducibility checks will record the code revision, archive and split checksums, versions, resolved configuration, class mapping, and seeds. Pytest will check deterministic contracts, artifact reload, and inference behavior. Human review will verify curation decisions, visual evidence, controlled comparisons, and the pre-test approval for model-quality targets, latency budgets, and repeatability tolerances. [Test Plan](docs/05_TEST_PLAN.md)
