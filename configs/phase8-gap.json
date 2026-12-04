@@ -1,0 +1,5 @@
+{
+  "experiment_id": "gap-001",
+  "factor": "pooling",
+  "value": "global_average"
+}

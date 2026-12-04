@@ -42,6 +42,17 @@ def evaluate_validation(model, dataset, expected_labels):
     Rows are true classes and columns are predicted classes in frozen ID order.
     ``expected_labels`` contains the validation labels in manifest order.
     """
+    return _evaluate_validation(model, dataset, expected_labels)
+
+
+def collect_validation(model, dataset, expected_labels):
+    """Return the full-split metrics and aligned, unrounded scores from one pass."""
+    batches = []
+    metrics = _evaluate_validation(model, dataset, expected_labels, batches)
+    return metrics, np.concatenate(batches, axis=0)
+
+
+def _evaluate_validation(model, dataset, expected_labels, score_batches=None):
     if np.asarray(expected_labels).size == 0:
         raise ValueError("Expected validation labels are empty")
     expected = _labels(expected_labels)
@@ -57,6 +68,8 @@ def evaluate_validation(model, dataset, expected_labels):
         if not np.array_equal(labels, expected[count:end]):
             raise ValueError(f"Validation label order differs from the manifest at batch offset {count}")
         scores = checked_scores(model, inputs)
+        if score_batches is not None:
+            score_batches.append(scores)
         np.add.at(confusion, (labels, scores.argmax(axis=1)), 1)
         true_scores = scores[np.arange(len(labels)), labels].astype(np.float64)
         loss_total -= float(np.log(np.clip(true_scores, epsilon, 1 - epsilon)).sum())
@@ -80,6 +93,43 @@ def evaluate_validation(model, dataset, expected_labels):
         "macro_recall": sum(metrics["recall"] for metrics in per_class.values()) / CLASS_COUNT,
         "macro_f1": float(_macro_f1(confusion)),
         "confusion_matrix": confusion.tolist(),
+        "per_class": per_class,
+    }
+
+
+def independent_metrics(labels, scores):
+    """Calculate classification metrics directly from aligned labels and scores."""
+    labels = _labels(labels)
+    scores = np.asarray(scores)
+    if (not len(labels) or scores.shape != (len(labels), CLASS_COUNT)
+            or scores.dtype.kind not in "iuf" or not np.isfinite(scores).all()):
+        raise ValueError("Expected nonempty labels aligned with finite scores of shape [count, 3]")
+
+    predicted = scores.argmax(axis=1)
+    per_class = {}
+    for class_id, name in enumerate(CLASS_NAMES):
+        actual_class = labels == class_id
+        predicted_class = predicted == class_id
+        true_positives = int(np.count_nonzero(actual_class & predicted_class))
+        support = int(np.count_nonzero(actual_class))
+        prediction_count = int(np.count_nonzero(predicted_class))
+        per_class[name] = {
+            "precision": true_positives / prediction_count if prediction_count else 0.0,
+            "recall": true_positives / support if support else 0.0,
+            "f1": 2 * true_positives / ((support + prediction_count) or 1),
+            "support": support,
+        }
+    confusion = [
+        np.bincount(predicted[labels == class_id], minlength=CLASS_COUNT).tolist()
+        for class_id in range(CLASS_COUNT)
+    ]
+    return {
+        "count": len(labels),
+        "accuracy": float(np.mean(labels == predicted, dtype=np.float64)),
+        "macro_precision": float(np.mean([metrics["precision"] for metrics in per_class.values()])),
+        "macro_recall": float(np.mean([metrics["recall"] for metrics in per_class.values()])),
+        "macro_f1": float(np.mean([metrics["f1"] for metrics in per_class.values()])),
+        "confusion_matrix": confusion,
         "per_class": per_class,
     }
 

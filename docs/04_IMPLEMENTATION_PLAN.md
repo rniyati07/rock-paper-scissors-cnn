@@ -89,7 +89,7 @@ The critical path is the reviewed environment → validated inventory → EDA an
 - **Verification and traceability** · Accumulate one confusion matrix over the entire validation split or compute from all aligned predictions and labels. Derive F1 per class as `2TP / (2TP + FP + FN)` in fixed order and take the unweighted mean with documented zero-division handling. Never average independently computed batch F1 scores. Verify full manifest coverage, including a partial last batch, and check that macro F1 identifies the saved checkpoint. FR-05, FR-07, NFR-01, NFR-03 · AC-02, AC-04, AC-05.
 - **Self-directed reflection** · Why is the mean of per-batch F1 values generally different from corpus-level macro F1? What does the gap between training and validation curves suggest?
 - **Exit and approval** · Team accepts a completed baseline with recoverable artifacts and auditable validation evidence. Preserve failed or interrupted attempts in the run log.
-- **Recorded outcome** · Phase 6 closed with owner approval after the Phase 6 portions of TP-08 and TP-14–TP-16 passed. The verified baseline is `baseline-001` at epoch 12. Phase 7 awaits separate approval. [Phase 6 execution evidence](05_TEST_PLAN.md#phase-6-execution-evidence)
+- **Recorded outcome** · Phase 6 closed with owner approval after the Phase 6 portions of TP-08 and TP-14–TP-16 passed. The verified baseline is `baseline-001` at epoch 12. [Phase 6 execution evidence](05_TEST_PLAN.md#phase-6-execution-evidence)
 
 ## Phase 7 — Validation and error analysis
 
@@ -98,7 +98,8 @@ The critical path is the reviewed environment → validated inventory → EDA an
 - **Files and deliverables** · `notebooks/03_validation_analysis.ipynb`, updates to `src/rps/evaluate.py` and its tests, validation plots and report under the baseline run directory, and updates to the experiment plan and log.
 - **Verification and traceability** · Compare validation sample count and label order to the manifest. Reconcile macro F1 under a documented development tolerance and link examples and plots to the checkpoint. Use observed differences as input to the Phase 8 tolerance decision. FR-05, FR-06, NFR-03, NFR-04 · AC-02, AC-05.
 - **Self-directed reflection** · Which confusion pairs are backed by enough samples to discuss? Which change would isolate the proposed cause of an error pattern?
-- **Exit and approval** · Team approves baseline findings, proposed controls, and the experiments to fund in Phase 8.
+- **Exit and approval** · The owner accepts the baseline findings and the evidence supporting the proposed comparisons. Approval of a Phase 8 implementation plan and specific experiments is a separate gate.
+- **Recorded outcome** · The owner approved Phase 7 closure on December 1, 2026, based on the verified TP-17 evidence. [Phase 7 verification](05_TEST_PLAN.md#phase-7-verification) · [Ranked hypotheses](07_EXPERIMENT_PLAN.md#ranked-hypotheses-for-phase-8-review)
 
 ## Phase 8 — Controlled model improvement
 
@@ -108,6 +109,7 @@ The critical path is the reviewed environment → validated inventory → EDA an
 - **Verification and traceability** · Audit run identities, controls and negative results. Benchmark representative development inputs on the intended local CPU. Verify local model reload and compare score or tensor outputs across local and Colab paths using development examples. Use this evidence to define the tolerances for Phase 10 interface checks. FR-04, FR-06, FR-07, NFR-01, NFR-03, NFR-04 · AC-02, AC-03, AC-04, AC-05.
 - **Self-directed reflection** · How large is the observed gain relative to run variation? Which target is supported by development evidence and which still needs a documented trade-off?
 - **Exit and approval** · Mandatory pre-test gate. Team signs off on the frozen candidate and the exact measurable model-quality targets, latency budgets with hardware and timing protocol, and repeatability tolerances with comparison scope. Record values, units, methods and pass conditions from development evidence. Hold Phase 9 until all are approved, even if the baseline remains the selected candidate.
+- **Recorded outcome** · Phase 8 closed on December 4, 2026, after TP-18 was verified and the owner approved TP-19. The verified pre-test record binds `baseline-001` epoch 12 to the approved evaluation protocol. Phase 9 awaits separate authorization. [Phase 8 verification](05_TEST_PLAN.md#phase-8-verification)
 
 ## Phase 9 — Final performance evaluation
 

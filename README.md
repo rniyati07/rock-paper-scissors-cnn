@@ -2,7 +2,7 @@
 
 This learning project will train a custom convolutional neural network to classify a still image of one hand as **Rock**, **Paper**, or **Scissors**. It follows the full deep learning workflow so students can explain how data quality, CNN architecture, and evaluation choices affect the result.
 
-**Status** · Phases 1–6 are closed. The trained baseline `baseline-001` selected epoch 12 with validation macro F1 of **0.987804** and passed local CPU portability. Phase 7 awaits separate approval. [Phase 6 evidence](docs/05_TEST_PLAN.md#phase-6-execution-evidence)
+**Status** · Phases 1–8 are closed. TP-19 approved the frozen `baseline-001` epoch-12 checkpoint and evaluation protocol after the model ranked first at **0.987804** validation macro F1. Phase 9 requires separate authorization. [Phase 8 verification](docs/05_TEST_PLAN.md#phase-8-verification)
 
 ## Scope and learning outcomes
 
@@ -134,7 +134,7 @@ $splitHash = Read-Host 'Paste the reviewed manifest sha256'
 & $py -m src.rps.phase4 freeze --config configs/data.json --expected-sha256 $splitHash
 ```
 
-**4. Review the training previews.** Open [phase4_data_preprocessing.ipynb](notebooks/phase4_data_preprocessing.ipynb) in VS Code. Select **Python 3.13 (RPS CNN)**, restart the kernel and run all cells. [preview.py](src/rps/preview.py) selects seeded training rows and displays the original, candidate size, 128 × 128 alternative, and each augmentation separately. [preprocessing.py](src/rps/preprocessing.py) provides the shared decoder and the `tf.data` batch builder tested in step 1.
+**4. Review the training previews.** Open [04_data_preprocessing.ipynb](notebooks/04_data_preprocessing.ipynb) in VS Code. Select **Python 3.13 (RPS CNN)**, restart the kernel and run all cells. [preview.py](src/rps/preview.py) selects seeded training rows and displays the original, candidate size, 128 × 128 alternative, and each augmentation separately. [preprocessing.py](src/rps/preprocessing.py) provides the shared decoder and the `tf.data` batch builder tested in step 1.
 
 Expect two PNG grids, `preview-summary.json` in the evidence directory, and a candidate contract SHA-256. Check shape, float32 range, class mapping, finger visibility, clipping, padding and lighting. The baseline pipeline defaults to augmentation disabled. Horizontal flip is displayed as a trial. If you change the candidate dimensions or transform settings in `configs/data.json`, restart and rerun the notebook to review the new candidate.
 
@@ -234,6 +234,91 @@ $exportHash = Read-Host 'Paste the export ZIP SHA-256 printed in Colab'
 ```
 
 Expect exit code zero, matching top-class indices, and a maximum absolute score difference at most `1e-5`. The verifier saves `local-verification.json` beside the ZIP. Share the Pytest summary, Colab run record, learning curves, and local verification report for the Phase 6 evidence review.
+
+### Phase 7 owner execution
+
+Use the repository root in PowerShell and the existing `.venv313`. This phase replays the trained checkpoint on the frozen validation partition and measures score sensitivity to two controlled image probes. [Diagnostic protocol](docs/07_EXPERIMENT_PLAN.md#phase-7-validation-diagnostics)
+
+**1. Run the local tests.** Expect a passing Pytest summary and exit code zero. The tests use small fixtures and temporary files to check existing metric and export behavior, replay alignment, and the diagnostic review gate.
+
+```powershell
+.\.venv313\Scripts\python.exe -m pytest tests/test_evaluate.py tests/test_artifacts.py tests/test_validation_analysis.py -q
+```
+
+**2. Replay and review validation.** Open [03_validation_analysis.ipynb](notebooks/03_validation_analysis.ipynb) in VS Code, select **Python 3.13 (RPS CNN)** (`rps-cnn-313`), and run sections 1–3 in order. The setup cell points to `artifacts/model/phase6/imports/baseline-001-export.zip` and the frozen Phase 4 `phase4-stage.zip`. Both ZIPs must be available locally. The replay checks both ZIP hashes and the full checkpoint SHA-256, then scores the 329 validation images on CPU with augmentation disabled.
+
+Expect 11 batches with 9 images in the last batch and class supports of 109 Rock, 107 Paper, and 113 Scissors. Review independent metric agreement within `1e-12` and the local macro F1 difference from recorded Colab epoch 12 within `1e-6`. Compare confusion counts and examine the one archived Colab CPU reference. Pause before variant scoring if a comparison differs unexpectedly. Review the archived learning curves, the selected and last epoch metrics, and the observed error gallery.
+
+**3. Review, freeze, and score the probes.** Run section 4 and inspect the three preview grids. In `diagnostics-review.csv`, enter `include` or `exclude` for each of the 108 pairs and supply a reason for every exclusion. Keep IDs and case fields intact. In section 5 paste the displayed plan SHA-256 to freeze the review. In section 6 paste the resulting frozen SHA-256 to score eligible pairs. Review per-class and overall counts, prediction flips, and true-class score changes. In section 7 enter the measured findings and separate ranked hypotheses for later review.
+
+The notebook writes evidence to `artifacts/model/phase6/validation/baseline-001/`. A restart can reload the saved replay summary. Use a fresh output directory for a new attempt. The directory contains `validation-summary.json`, `predictions.csv`, `per-class.csv`, the curves, confusion and error figures, the diagnostic plan, previews, review CSV and frozen JSON, `diagnostics.csv`, `diagnostics-summary.json`, and `validation-report.md`. Keep the saved notebook outputs clear so image grids and results stay in the Git-ignored evidence directory. Share the Pytest summary, metric comparisons, review digest, diagnostic aggregates, and final report for TP-17 review.
+
+### Phase 8 owner execution
+
+Use Windows PowerShell from the repository root with `.venv313`, the frozen Phase 4 staging ZIP and audit, the verified Phase 6 baseline export, and the Phase 7 validation evidence. Full training uses a hosted Colab Python 3.13 Tesla T4 runtime. Keep the local evidence under `artifacts/` and upload only the two ZIPs specified in step 5. [Experiment protocol](docs/07_EXPERIMENT_PLAN.md#phase-8-controlled-comparisons) · [Experiment log](docs/08_EXPERIMENT_LOG.md#phase-8-registered-attempts)
+
+**1. Run the local test suite.** Expect a passing Pytest summary and exit code zero. Share the actual summary and preserve any failures for review.
+
+```powershell
+$py = '.\.venv313\Scripts\python.exe'
+$p8 = 'artifacts/model/phase8'
+$p7 = 'artifacts/model/phase6/validation/baseline-001'
+$base = 'artifacts/model/phase6/imports/baseline-001-export.zip'
+$audit = 'artifacts/data/phase4/b5fc922ce16bb57bf33a90859a18e8d17cc37b4f294955b4b63ca4d96a50cacb/staging/abcf3bf9f3172fe6101775e151d47b342657f27f2d59afd788172abc315a8e9e/staging-audit.json'
+$stage = Join-Path (Split-Path -Parent $audit) 'phase4-stage.zip'
+& $py -m pytest -q
+```
+
+**2. Review the translation preview.** Inspect `translation-preview.png` and `translation-preview.json` under `$p8/translation`. There are two frozen training originals per class, each with four near-bound variants covering all horizontal and vertical shift sign combinations. Check that each variant preserves finger visibility and gesture readability. If accepted, enter the preview JSON SHA-256 printed by the command and a reference to your approval. The approval writes `translation-preview-approval.json`, which binds the reviewed preview to the registered training settings.
+
+```powershell
+& $py -m src.rps.phase8 translation-preview --stage $stage --out "$p8/translation"
+$previewHash = Read-Host 'Paste the reviewed translation preview SHA-256'
+$previewApproval = Read-Host 'Enter the owner approval reference for the reviewed preview'
+& $py -m src.rps.phase8 translation-approve --dir "$p8/translation" --expected-preview-sha256 $previewHash --approval-ref $previewApproval
+```
+
+**3. Review, freeze, and score the border diagnostic.** Prepare `border-plan.json`, `border-review.csv`, and a `border-preview-<class>.png` for each class under `$p8/border`. For all 30 Phase 7 hard-mask-eligible cases, inspect the original, hard border, and gradual border. Enter `include` or `exclude` in the review CSV and give a reason for each exclusion. Preserve the case fields and IDs. Freeze using the printed plan SHA-256, then score using the printed `border-frozen.json` SHA-256. Review `border-pairs.csv` and `border-summary.json` for the frozen intersection, class-level counts, top-class flips and true-class score changes. The diagnostic uses the existing baseline checkpoint.
+
+```powershell
+& $py -m src.rps.phase8 border-prepare --baseline $base --stage $stage --phase7 $p7 --out "$p8/border"
+$planHash = Read-Host 'Paste the reviewed border plan SHA-256'
+& $py -m src.rps.phase8 border-freeze --dir "$p8/border" --expected-plan-sha256 $planHash
+$frozenHash = Read-Host 'Paste the frozen border review SHA-256'
+& $py -m src.rps.phase8 border-score --baseline $base --stage $stage --phase7 $p7 --dir "$p8/border" --expected-frozen-sha256 $frozenHash
+```
+
+**4. Prepare the registered experiment inputs.** Each command checks the frozen staging identities and writes a `phase8-source.zip` and `input-audit.json` to a fresh per-run directory. The second command requires the approved translation preview record. Check the printed `experiment_id` and save `source_archive_sha256` and `stage_archive_sha256` from its audit.
+
+```powershell
+& $py -m src.rps.train prepare-experiment --config configs/phase8-gap.json --stage-audit $audit --output-dir "$p8/input/gap-001"
+& $py -m src.rps.train prepare-experiment --config configs/phase8-translate.json --stage-audit $audit --translation-approval "$p8/translation/translation-preview-approval.json" --output-dir "$p8/input/translate-001"
+```
+
+**5. Train `gap-001`, then `translate-001`.** Open [04_colab_experiments.ipynb](notebooks/04_colab_experiments.ipynb) via **File → Upload notebook** in hosted Colab. For each registered run, start with a fresh session, upload that run's `phase8-source.zip` and the approved `phase4-stage.zip` to `/content/`, and run the cells in order. Paste the local expected digests, check the registered run ID, and verify the exact package pins and actual Tesla T4 before mounting Drive and starting in `new` mode. Expect 1,531 train and 329 validation images per epoch, 48 optimizer steps per epoch, and 15 completed epochs with finite metrics. The notebook checks the history and displays the selected epoch, learning curves, export path, and export SHA-256.
+
+Each Drive directory `/content/drive/MyDrive/rps-cnn/phase8/<run-id>/` retains completed epoch records, checkpoints, `run.json`, `history.csv`, `recovery.json`, and the export. Recover an interrupted run in `resume` mode with the same source ZIP, stage ZIP, runtime type, and ID. Preserve stopped or failed attempt records, errors, and any partial checkpoints. If recovery has no verified checkpoint, retain the attempt and review before registering a retry. Download each completed export to `$p8/imports/` with its printed SHA-256. Preserve the actual filename if a recovered export uses a different name.
+
+**6. Compare locally on CPU.** Use both Colab exports and their SHA-256 values, the per-run source input directories, and the saved border evidence. If an attempt terminates without an export, replace that candidate flag and its arguments with `--failed-attempt <run-id> <path-to-saved-run.json>`. Use the actual saved record, including a stale `running` record if the session terminated. If no `run.json` was written, save a JSON record with `run_id`, `status` set to `failed`, and the observed `error`. Retain the failure evidence and continue the comparison if at least one candidate completed.
+
+```powershell
+$gapHash = Read-Host 'Paste the gap-001 export SHA-256 printed in Colab'
+$translateHash = Read-Host 'Paste the translate-001 export SHA-256 printed in Colab'
+& $py -m src.rps.phase8 compare --baseline $base --stage $stage --phase7 $p7 --border-dir "$p8/border" --expected-frozen-sha256 $frozenHash --input-dir "$p8/input" `
+    --candidate gap-001 "$p8/imports/gap-001-export.zip" $gapHash `
+    --candidate translate-001 "$p8/imports/translate-001-export.zip" $translateHash `
+    --out "$p8/comparison"
+```
+
+Expect `comparison.json`, `comparison.md`, `learning-curves.png`, `generalization-gaps.png`, and provisional `selection.json` under `$p8/comparison`. Each locally verified run has its own `metrics.json`, `predictions.csv`, `diagnostics.csv`, `robustness.json`, `history.csv`, `learning-curves.png`, `benchmark.json` and `local-verification.json`. A local verification failure saves a separate failure record and excludes that candidate. If neither candidate passes, the comparison saves the evidence, returns exit code 1, and stops before selection. Verify sample coverage, the individual Colab CPU reference, the metric tolerances, the prespecified ranking, and equal probe IDs across models. Inspect train and validation curves at matched epochs and each selected epoch and the clean train and validation gaps for those checkpoints. Share the Pytest summary, review hashes, input audits, run and recovery records, actual export digests, comparison, and benchmark evidence for review.
+
+**7. Record the pre-test gate.** The owner approved TP-19 on December 4, 2026. The command below records the gate after explicit sign-off and verifies the reviewed selection and its evidence. The completed record is `$p8/pretest-approval.json`. Reserved test evaluation requires separate owner authorization. [TP-18 and TP-19](docs/05_TEST_PLAN.md#phase-8-verification)
+
+```powershell
+$selectionHash = Read-Host 'Paste the reviewed selection.json SHA-256'
+$pretestApproval = Read-Host 'Enter the owner pre-test approval reference'
+& $py -m src.rps.phase8 freeze --selection "$p8/comparison/selection.json" --expected-sha256 $selectionHash --approval-ref $pretestApproval --out "$p8/pretest-approval.json"
+```
 
 ### Later phases
 

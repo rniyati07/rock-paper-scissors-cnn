@@ -1,9 +1,12 @@
-"""Verify Phase 6 ZIP bundles and check trained checkpoint portability on local CPU."""
+"""Verify ZIP bundles for local CPU portability and validation replay."""
 
 import argparse
+from collections import Counter
+from contextlib import contextmanager
 import csv
 import hashlib
 from importlib.metadata import version
+from io import StringIO
 import json
 import math
 from pathlib import Path
@@ -14,7 +17,7 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
 from .dataset import filesystem_path, safe_members, sha256_file
-from .phase4 import PACKAGES, digest, json_bytes, load_json, runtime
+from .phase4 import PACKAGES, SOURCES, STAGE_FIELDS, digest, json_bytes, load_json, runtime
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -23,6 +26,7 @@ EXPORT_FILES = frozenset({
     "class-mapping.json", "contract.json", "run.json", "epochs.json", "recovery.json", "reference.png",
     "reference.json",
 })
+EXPERIMENT_EXPORT_FILES = EXPORT_FILES | {"experiment.json"}
 HISTORY_FIELDS = {
     "epoch", "train_loss", "train_accuracy", "val_loss", "val_accuracy", "val_macro_f1",
     "train_count", "validation_count", "optimizer_iterations",
@@ -32,6 +36,10 @@ VALIDATION_SUPPORT = [109, 107, 113]
 PARITY_TOLERANCE = 1e-5
 METRIC_TOLERANCE = 1e-12
 CPU = "/CPU:0"
+BASELINE_EXPORT_SHA256 = "5de20548ea0ebd2b5f65a61529921e35beba067faf47728b76ed427109d0e82c"
+BASELINE_MODEL_SHA256 = "08e600384caf1d02e39a15c73277186b0edc8340f88403cdb4043f05dd636f6b"
+VALIDATION_STAGE_SHA256 = "8444345adb899708b13a05d0095cc4c8364abf3c479a8990b9fdc53f53f2b4d9"
+STAGE_RECORDS = frozenset({*SOURCES, "contract.json", "development.csv", "reference.npy"})
 
 
 def _unique_keys(pairs):
@@ -69,6 +77,14 @@ def _check_archive_sha(stream, expected_sha256):
     stream.seek(0)
 
 
+def _copy_checked_member(bundle, member, target, expected_sha256):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with bundle.open(member) as source, target.open("xb") as output:
+        shutil.copyfileobj(source, output)
+    if sha256_file(target) != expected_sha256:
+        raise ValueError(f"Content checksum mismatch for {member.filename}")
+
+
 def extract_verified(archive, expected_sha256, destination, manifest_name, files_field="files"):
     """Copy verified members to a new directory and return the manifest."""
     if not _is_sha256(expected_sha256):
@@ -93,12 +109,7 @@ def extract_verified(archive, expected_sha256, destination, manifest_name, files
                 raise ValueError("ZIP membership differs from its manifest")
             (validated / manifest_name).write_bytes(manifest_data)
             for name, checksum in files.items():
-                target = validated / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with bundle.open(members[name]) as source, target.open("xb") as output:
-                    shutil.copyfileobj(source, output)
-                if sha256_file(target) != checksum:
-                    raise ValueError(f"Content checksum mismatch for {name}")
+                _copy_checked_member(bundle, members[name], validated / name, checksum)
         _check_archive_sha(stream, expected_sha256)
         # mkdir reserves the name even if a concurrent extraction used it first.
         destination.mkdir()
@@ -111,10 +122,11 @@ def extract_verified(archive, expected_sha256, destination, manifest_name, files
     return manifest
 
 
-def write_bundle(path, files):
+def write_bundle(path, files, *, experiment=False):
     """Publish a new export ZIP and return its SHA-256 for download verification."""
-    if set(files) != EXPORT_FILES:
-        raise ValueError("Invalid Phase 6 export membership")
+    required = EXPERIMENT_EXPORT_FILES if experiment else EXPORT_FILES
+    if set(files) != required:
+        raise ValueError(f"Invalid Phase {8 if experiment else 6} export membership")
     target = filesystem_path(path)
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"Export already exists: {target}")
@@ -154,7 +166,30 @@ def _pins():
     return {name: entries[name] for name in (*PACKAGES, "matplotlib")}
 
 
-def _validate_history(directory, run, training, files):
+def _verified_local_runtime():
+    pins = _pins()
+    local = runtime({name: pins[name] for name in PACKAGES})
+    local["packages"]["matplotlib"] = version("matplotlib")
+    _require_fields(local["packages"], pins, "Local packages")
+    return local
+
+
+def _load_cpu_model(path, config):
+    import tensorflow as tf
+
+    from .model import signature
+
+    with tf.device(CPU):
+        model = tf.keras.models.load_model(path, compile=False, safe_mode=True)
+        observed = signature(model)
+        expectation = {"input_shape": [None, *config["input_shape"]], "output_shape": [None, 3],
+                       "input_dtype": "float32", "output_dtype": "float32"}
+        if observed != expectation or model.count_params() != config["architecture"]["trainable_parameters"]:
+            raise ValueError("Reloaded checkpoint differs from the approved model signature or parameter count")
+    return model, observed
+
+
+def _validate_history(directory, run, training, files, *, seed=None):
     from .evaluate import best_epoch
 
     with (directory / "history.csv").open(encoding="utf-8", newline="") as stream:
@@ -184,6 +219,11 @@ def _validate_history(directory, run, training, files):
         _require_fields(record, {"epoch": epoch, "train_count": counters["train_count"],
                                 "optimizer_iterations": counters["optimizer_iterations"],
                                 "train_accuracy": rates[0], "train_loss": losses[0]}, f"Epoch {epoch} record")
+        if seed is not None:
+            elapsed = record.get("elapsed_seconds")
+            if (record.get("shuffle_seed") != seed + epoch - 1 or type(elapsed) not in (float, int)
+                    or not math.isfinite(elapsed) or elapsed <= 0):
+                raise ValueError(f"Epoch {epoch} has an invalid shuffle seed or elapsed time")
         validation = record["validation"]
         _require_fields(validation, {"count": counters["validation_count"], "macro_f1": rates[2],
                                     "accuracy": rates[1], "loss": losses[1]}, f"Epoch {epoch} validation")
@@ -231,10 +271,11 @@ def compare_reference(actual, expected, top_class_index):
     return maximum
 
 
-def _verified_records(directory, manifest):
+def _verified_records(directory, manifest, *, experiment=False):
     files = manifest["files"]
-    if files.keys() != EXPORT_FILES:
-        raise ValueError("Invalid Phase 6 export membership")
+    required = EXPERIMENT_EXPORT_FILES if experiment else EXPORT_FILES
+    if files.keys() != required:
+        raise ValueError(f"Invalid Phase {8 if experiment else 6} export membership")
 
     def read(name):
         return _object((directory / name).read_bytes(), name)
@@ -299,6 +340,195 @@ def _verified_records(directory, manifest):
     return approved, contract, run, reference
 
 
+def _development_stage_rows(content, files, class_mapping):
+    reader = csv.DictReader(StringIO(content.decode("utf-8"), newline=""))
+    if tuple(reader.fieldnames or ()) != STAGE_FIELDS:
+        raise ValueError("Filtered development manifest has incompatible columns")
+    images = set()
+    counts = Counter()
+    rows = {name: [] for name in FROZEN_COUNTS}
+    for row in reader:
+        name, split = row["relative_path"], row["split"]
+        if (None in row or not row["group_id"] or not _is_sha256(row["image_id"])
+                or name != f"images/{row['image_id']}.png" or name in images
+                or split not in FROZEN_COUNTS or row["label"] not in class_mapping
+                or not _is_sha256(row["file_sha256"]) or files.get(name) != row["file_sha256"]):
+            raise ValueError("Invalid filtered development assignment")
+        images.add(name)
+        counts[split] += 1
+        rows[split].append(row)
+    if files.keys() != images | STAGE_RECORDS:
+        raise ValueError("Staged ZIP contains unexpected data")
+    support = Counter(row["label"] for row in rows["validation"])
+    ordered_classes = sorted(class_mapping, key=class_mapping.get)
+    if counts != FROZEN_COUNTS or [support[label] for label in ordered_classes] != VALIDATION_SUPPORT:
+        raise ValueError("Development counts or validation class support differ from the frozen split")
+    return rows
+
+
+def _extract_development(archive, destination, split, identities, class_mapping, file_hashes, reference=None):
+    with filesystem_path(archive).open("rb") as stream:
+        _check_archive_sha(stream, VALIDATION_STAGE_SHA256)
+        with ZipFile(stream) as bundle:
+            members = safe_members(bundle)
+            if "stage.json" not in members:
+                raise ValueError("Staged ZIP is missing stage.json")
+            index = _object(bundle.read(members["stage.json"]), "stage.json")
+            _require_fields(index, {"split_sha256": identities["split_sha256"],
+                                    "contract_sha256": identities["contract_sha256"],
+                                    "counts": FROZEN_COUNTS}, "Staging record")
+            files = index.get("files")
+            _check_hashes(files)
+            if ("stage.json" in files or members.keys() != files.keys() | {"stage.json"}
+                    or len(bundle.infolist()) != len(members)):
+                raise ValueError("Staged ZIP membership differs from stage.json")
+            _require_fields(files, file_hashes, "Staging checksums")
+            content = bundle.read(members["development.csv"])
+            if digest(content) != files["development.csv"]:
+                raise ValueError("Filtered development manifest checksum mismatch")
+            rows = _development_stage_rows(content, files, class_mapping)[split]
+            if reference is not None and not any(
+                row["image_id"] == reference["image_id"] and row["file_sha256"] == reference["image_sha256"]
+                for row in rows
+            ):
+                raise ValueError("Export validation reference differs from the staged assignment")
+            for row in rows:
+                name = row["relative_path"]
+                _copy_checked_member(bundle, members[name], destination / name, row["file_sha256"])
+        _check_archive_sha(stream, VALIDATION_STAGE_SHA256)
+    return rows
+
+
+def _extract_validation(archive, destination, run, class_mapping, contract_file_sha256, reference):
+    return _extract_development(
+        archive, destination, "validation", run, class_mapping,
+        {"development.csv": run["development_manifest_sha256"], "contract.json": contract_file_sha256},
+        reference,
+    )
+
+
+def development_images(stage_zip, destination, split):
+    """Extract only one partition of the approved development stage in manifest order."""
+    if split not in ("train", "validation"):
+        raise ValueError("Choose the train or validation partition of the development stage")
+    approved = load_json(REPOSITORY / "configs/baseline.json")
+    return _extract_development(
+        stage_zip, filesystem_path(destination), split, approved, approved["class_mapping"], {},
+    )
+
+
+@contextmanager
+def validation_inputs(baseline_zip, stage_zip):
+    """Yield the verified CPU model, validation rows, image root, contract, run, history, and curves.
+
+    The development archive contributes only its validation images to the temporary workspace.
+    Temporary paths stay available within the context.
+    """
+    with TemporaryDirectory() as temp:
+        directory = Path(temp) / "baseline"
+        manifest = extract_verified(baseline_zip, BASELINE_EXPORT_SHA256, directory, "manifest.json")
+        config, contract, run, reference = _verified_records(directory, manifest)
+        _require_fields(run, {"run_id": "baseline-001", "best_epoch": 12, "best_model_sha256": BASELINE_MODEL_SHA256,
+                              "stage_archive_sha256": VALIDATION_STAGE_SHA256}, "Approved baseline")
+        _verified_local_runtime()
+        _validate_history(directory, run, config["training"], manifest["files"])
+
+        root = Path(temp) / "validation"
+        rows = _extract_validation(stage_zip, root, run, config["class_mapping"], manifest["files"]["contract.json"],
+                                   reference)
+        model, _ = _load_cpu_model(directory / "best.keras", config)
+        yield model, rows, root, contract, run, directory / "history.csv", directory / "learning-curves.png"
+
+
+def _cpu_reference(directory, config, contract, reference):
+    import tensorflow as tf
+
+    from .model import checked_scores
+    from .preprocessing import preprocess
+
+    model, observed = _load_cpu_model(directory / "best.keras", config)
+    with tf.device(CPU):
+        image = preprocess(directory / "reference.png", contract)[None]
+        scores = checked_scores(model, image)[0].tolist()
+    difference = compare_reference(scores, reference.get("scores"), reference.get("top_class_index"))
+    return model, observed, scores, difference
+
+
+def _verified_experiment_record(directory, baseline, run, input_audit, experiment_id):
+    from .experiments import APPROVAL_SOURCE, EXPERIMENT_MODULE, EXPERIMENT_SOURCE, require_t4
+    from .train import BASELINE_SHA256, MODEL_SOURCE_SHA256, SOURCE_FILES, _experiment_record
+
+    record = _object((directory / "experiment.json").read_bytes(), "experiment record")
+    approval_json = record.get("translation_approval_json")
+    if approval_json is not None and not isinstance(approval_json, str):
+        raise ValueError("Experiment contains an invalid preview approval")
+    expected, identities = _experiment_record(
+        baseline, json_bytes(record.get("spec")), None if approval_json is None else approval_json.encode("utf-8"),
+    )
+    if json_bytes(record) != json_bytes(expected) or identities["experiment_id"] != experiment_id:
+        raise ValueError("Export does not contain the requested registered experiment and configuration")
+    config = expected["effective_config"]
+    parameters = config["architecture"]["trainable_parameters"]
+    _require_fields(run, identities | {
+        "run_id": experiment_id, "config_sha256": BASELINE_SHA256,
+        "checkpoint_rule": "highest exact whole-validation macro F1; earliest epoch on exact tie",
+        "model_bytes": (directory / "best.keras").stat().st_size, "trainable_parameters": parameters,
+    }, "Experiment run")
+    require_t4(run["runtime"])
+    required_sources = {*SOURCE_FILES, EXPERIMENT_SOURCE, EXPERIMENT_MODULE}
+    if approval_json is not None:
+        required_sources.add(APPROVAL_SOURCE)
+        _require_fields(run["source_files"], {
+            APPROVAL_SOURCE: identities["translation_approval_sha256"],
+        }, "Packaged preview approval")
+    if set(run["source_files"]) != required_sources:
+        raise ValueError("Experiment source membership differs from the registered files")
+    _require_fields(run["source_files"], {
+        EXPERIMENT_SOURCE: identities["experiment_spec_sha256"], "src/rps/model.py": MODEL_SOURCE_SHA256,
+    }, "Experiment source")
+    audit = input_audit if isinstance(input_audit, dict) else _object(
+        filesystem_path(input_audit).read_bytes(), "experiment input audit",
+    )
+    if identities.keys() - run.keys() or identities.keys() - audit.keys():
+        raise ValueError("Experiment run or input audit is missing configuration or approval identities")
+    source_keys = ("git_revision", "source_archive_sha256", "stage_archive_sha256", "counts",
+                   "split_sha256", "contract_sha256", "development_manifest_sha256", "config_sha256")
+    _require_fields(audit, identities | {key: run[key] for key in source_keys}
+                    | {"files": run["source_files"]}, "Experiment input audit")
+    return config, record
+
+
+@contextmanager
+def verified_experiment_inputs(bundle, expected_sha256, stage_zip, input_audit, experiment_id):
+    """Yield a CPU-verified candidate and its temporary frozen validation inputs."""
+    with TemporaryDirectory() as temp:
+        directory = Path(temp) / "candidate"
+        manifest = extract_verified(bundle, expected_sha256, directory, "manifest.json")
+        baseline, contract, run, reference = _verified_records(directory, manifest, experiment=True)
+        config, experiment = _verified_experiment_record(directory, baseline, run, input_audit, experiment_id)
+        local = _verified_local_runtime()
+        _validate_history(directory, run, config["training"], manifest["files"], seed=config["seed"])
+
+        root = Path(temp) / "validation"
+        rows = _extract_validation(
+            stage_zip, root, run, config["class_mapping"], manifest["files"]["contract.json"], reference,
+        )
+        if reference["image_id"] != min(row["image_id"] for row in rows):
+            raise ValueError("Candidate Colab CPU reference differs from the fixed validation image")
+        model, observed, scores, delta = _cpu_reference(directory, config, contract, reference)
+        verification = {
+            "status": "passed", "run_id": run["run_id"], "bundle_sha256": expected_sha256,
+            "model_sha256": run["best_model_sha256"], "model_bytes": run["model_bytes"],
+            "trainable_parameters": run["trainable_parameters"], "signature": observed,
+            "reference_id": reference["image_id"], "reference_image_sha256": reference["image_sha256"],
+            "colab_reference_device": reference["device"], "colab_scores": reference["scores"],
+            "local_runtime": local | {"os": platform.platform(), "device": CPU}, "local_scores": scores,
+            "top_class_index": reference["top_class_index"], "max_abs_score_difference": delta,
+            "tolerance": PARITY_TOLERANCE, "experiment": experiment,
+        }
+        yield model, rows, root, contract, run, directory / "history.csv", directory / "learning-curves.png", verification
+
+
 def verify_cpu(bundle, expected_sha256):
     """Validate the export and write the local CPU parity record alongside the ZIP."""
     bundle = filesystem_path(bundle)
@@ -309,27 +539,10 @@ def verify_cpu(bundle, expected_sha256):
         directory = Path(temp) / "verified"
         manifest = extract_verified(bundle, expected_sha256, directory, "manifest.json")
         config, contract, run, reference = _verified_records(directory, manifest)
-        pins = _pins()
-        local = runtime({name: pins[name] for name in PACKAGES})
-        local["packages"]["matplotlib"] = version("matplotlib")
-        _require_fields(local["packages"], pins, "Local packages")
+        local = _verified_local_runtime()
         _validate_history(directory, run, config["training"], manifest["files"])
 
-        import tensorflow as tf
-
-        from .model import checked_scores, signature
-        from .preprocessing import preprocess
-
-        with tf.device(CPU):
-            model = tf.keras.models.load_model(directory / "best.keras", compile=False, safe_mode=True)
-            expectation = {"input_shape": [None, *config["input_shape"]], "output_shape": [None, 3],
-                           "input_dtype": "float32", "output_dtype": "float32"}
-            observed = signature(model)
-            if observed != expectation or model.count_params() != config["architecture"]["trainable_parameters"]:
-                raise ValueError("Reloaded checkpoint differs from the approved model signature or parameter count")
-            image = preprocess(directory / "reference.png", contract)[None]
-            scores = checked_scores(model, image)[0].tolist()
-        difference = compare_reference(scores, reference.get("scores"), reference.get("top_class_index"))
+        _, observed, scores, difference = _cpu_reference(directory, config, contract, reference)
         result = {
             "status": "passed", "check": "TP-16", "run_id": run["run_id"], "bundle_sha256": expected_sha256,
             "model_sha256": reference["model_sha256"], "reference_id": reference["image_id"],
