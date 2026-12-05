@@ -6,24 +6,19 @@ import csv
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 import hashlib
-from io import BytesIO, StringIO
+from io import StringIO
 import json
-import ntpath
-import os
 from pathlib import Path
-from random import Random
 import shutil
-import stat
 from tempfile import TemporaryDirectory
-import unicodedata
 import warnings
 from zipfile import ZipFile
 
-import numpy as np
 from PIL import Image
 
+from .artifacts import CLASSES, DATASET_EVIDENCE, RELEASE, digest, filesystem_path, safe_members, sha256_file
 
-CLASSES = ("rock", "paper", "scissors")
+
 NESTED_ROOT = "rps-cv-images"
 SOURCE_URL = "https://www.kaggle.com/datasets/drgfreeman/rockpaperscissors"
 
@@ -63,59 +58,6 @@ class DatasetRun:
     inventory: Path
     report: Path
     summary: dict
-
-
-def filesystem_path(path):
-    """Use extended-length Windows paths for filesystem I/O."""
-    path = Path(path)
-    if os.name != "nt":
-        return path
-    absolute = os.path.abspath(path)
-    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
-        return Path(absolute)
-    if absolute.startswith("\\\\"):
-        return Path("\\\\?\\UNC\\" + absolute[2:])
-    return Path("\\\\?\\" + absolute)
-
-
-def sha256_file(path):
-    with filesystem_path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def safe_members(archive):
-    """Preflight ZIP names and directory aliases with Windows path rules."""
-    entries = {}
-    paths = {}
-    files = {}
-    for member in archive.infolist():
-        name = member.filename
-        parts = name.removesuffix("/").split("/")
-        kind = stat.S_IFMT(member.external_attr >> 16)
-        expected_kind = stat.S_IFDIR if member.is_dir() else stat.S_IFREG
-        if (
-            name != member.orig_filename
-            or "\\" in name
-            or ":" in name
-            or any(not part or part in (".", "..") or ntpath.isreserved(part) for part in parts)
-            or member.external_attr & 0x400
-            or kind not in (0, expected_kind)
-            or member.flag_bits & 1
-        ):
-            raise ValueError(f"Unsafe ZIP member: {name!r}")
-
-        for length in range(1, len(parts) + 1):
-            spelling = "/".join(parts[:length])
-            key = unicodedata.normalize("NFC", spelling).casefold()
-            is_dir = length < len(parts) or member.is_dir()
-            if paths.setdefault(key, (spelling, is_dir)) != (spelling, is_dir):
-                raise ValueError(f"ZIP path collision: {name!r}")
-        if key in entries:
-            raise ValueError(f"ZIP path collision: {name!r}")
-        entries[key] = member
-        if not member.is_dir():
-            files[spelling] = member
-    return dict(sorted(files.items()))
 
 
 def ensure_directory(path):
@@ -177,12 +119,13 @@ def publish_raw(source, release, dataset_id):
         complete.touch(exist_ok=False)
     return copy, extracted
 
+
 def inspect_image(path, relative, dataset_id):
     parts = relative.split("/")
     label_path = parts[1:] if parts[0] == NESTED_ROOT else parts
     source_label = label_path[0] if len(label_path) > 1 else ""
     label = source_label if len(label_path) == 2 and source_label in CLASSES else ""
-    image_id = hashlib.sha256(f"{dataset_id}/{relative}".encode("utf-8")).hexdigest()
+    image_id = digest(f"{dataset_id}/{relative}".encode("utf-8"))
     row = ImageRow(dataset_id, image_id, relative, path.stat().st_size, source_label, label)
     row.file_sha256 = sha256_file(path)
     issues = [] if label else ["unmapped_label"]
@@ -201,9 +144,7 @@ def inspect_image(path, relative, dataset_id):
                 # Palette indices are not colors. Preserve other modes without lossy conversion.
                 pixels = image.convert("RGBA") if image.mode in ("P", "PA") else image
                 convention = json.dumps([pixels.size, pixels.mode, pixels.getbands()]).encode("utf-8")
-                digest = hashlib.sha256(convention + b"\0")
-                digest.update(pixels.tobytes())
-                row.pixel_sha256 = digest.hexdigest()
+                row.pixel_sha256 = digest(convention + b"\0" + pixels.tobytes())
         row.decode_status = "ok"
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
         row.decode_status = "failed"
@@ -305,10 +246,7 @@ def write_outputs(run, provenance, rows):
     with TemporaryDirectory(prefix=".inventory-", dir=inventory.parent) as temp:
         working = Path(temp)
         csv_path = working / run.inventory.name
-        with csv_path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=[field.name for field in fields(ImageRow)], lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(asdict(row) for row in rows)
+        csv_path.write_bytes(csv_bytes((asdict(row) for row in rows), [field.name for field in fields(ImageRow)]))
         json_path = working / run.provenance.name
         json_path.write_text(json.dumps(provenance, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         csv_path.replace(inventory)
@@ -327,13 +265,14 @@ def prepare_dataset(source, workspace):
     dataset_id = sha256_file(source)
     with ZipFile(source) as archive:
         members = safe_members(archive)
-    raw = workspace / "data" / "raw"
-    manifests = workspace / "data" / "manifests" / dataset_id
-    reports = workspace / "artifacts" / "data" / dataset_id
+    release = workspace / RELEASE
+    raw = release / "source"
+    manifests = release / "inventory"
+    reports = workspace / DATASET_EVIDENCE / "validation"
     for location in (workspace / "data", raw, manifests.parent, manifests, reports.parent.parent, reports.parent, reports):
         ensure_directory(location)
     raw.mkdir(parents=True, exist_ok=True)
-    copy, extracted = publish_raw(source, raw / dataset_id, dataset_id)
+    copy, extracted = publish_raw(source, raw, dataset_id)
     rows = []
     metadata_files = []
     image_extensions = Image.registered_extensions()
@@ -368,112 +307,12 @@ def prepare_dataset(source, workspace):
     return run
 
 
-def load_validated_inventory(workspace, dataset_id, inventory_sha256):
-    raw = workspace / "data" / "raw" / dataset_id
-    manifests = filesystem_path(workspace / "data" / "manifests" / dataset_id)
-    inventory = manifests / "inventory.csv"
-    provenance = json.loads((manifests / "provenance.json").read_text(encoding="utf-8"))
-    if provenance["sha256"] != dataset_id or sha256_file(raw / "archive.zip") != dataset_id:
-        raise ValueError("Archive identity differs from the approved release")
-    if sha256_file(inventory) != inventory_sha256:
-        raise ValueError("Inventory identity differs from the approved inventory")
-    with inventory.open(encoding="utf-8", newline="") as handle:
-        rows = []
-        for values in csv.DictReader(handle):
-            for key in ("width", "height", "channels"):
-                values[key] = int(values[key]) if values[key] else None
-            values["size_bytes"] = int(values["size_bytes"])
-            rows.append(ImageRow(**values))
-    if {row.dataset_id for row in rows} != {dataset_id}:
-        raise ValueError("Inventory contains unexpected dataset IDs")
-    if len({row.image_id for row in rows}) != len(rows):
-        raise ValueError("Duplicate image IDs in inventory")
-    return raw / "extracted", rows
-
-
-def sample_class_rows(rows, count, seed):
-    rng = Random(seed)
-    ordered = sorted(rows, key=lambda row: row.image_id)
-    samples = {}
-    for label in CLASSES:
-        members = [row for row in ordered if row.label == label]
-        samples[label] = rng.sample(members, min(count, len(members)))
-    return samples
-
-
-def difference_hash(image):
-    gray = np.asarray(image.convert("L").resize((9, 8), Image.Resampling.LANCZOS))
-    bits = np.packbits(gray[:, 1:] > gray[:, :-1])
-    return int.from_bytes(bits.tobytes(), "big")
-
-
-def screen_hashes(hashes, radius):
-    counts = [0] * 65
-    candidates = []
-    ordered = sorted(hashes.items())
-    for index, (left, first) in enumerate(ordered):
-        for right, second in ordered[index + 1:]:
-            distance = (first ^ second).bit_count()
-            counts[distance] += 1
-            if distance <= radius:
-                candidates.append((left, right, distance))
-    return counts, sorted(candidates, key=lambda pair: (pair[2], pair[0], pair[1]))
-
-
-def border_mask(height, width, border_width):
-    if not 0 < 2 * border_width < min(height, width):
-        raise ValueError("Border width must leave a nonempty interior")
-    mask = np.ones((height, width), dtype=bool)
-    mask[border_width:-border_width, border_width:-border_width] = False
-    return mask
-
-
-def measure_image(path, border_width, expected_sha256=None):
-    content = path.read_bytes()
-    if expected_sha256 and hashlib.sha256(content).hexdigest() != expected_sha256:
-        raise ValueError(f"Image differs from approved inventory: {path}")
-    with Image.open(BytesIO(content)) as image:
-        pixels = np.asarray(image.convert("RGB"))
-        image_hash = difference_hash(image)
-        metadata_keys = sorted(image.info)
-        exif_tags = sorted(image.getexif())
-    height, width, _ = pixels.shape
-    border = pixels[border_mask(height, width, border_width)]
-    red, green, blue = np.moveaxis(pixels, -1, 0)
-    # Rec. 709 coefficients on stored RGB, used here as a brightness proxy.
-    luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
-    luminance_histogram = np.bincount(np.rint(luminance).astype(np.uint8).ravel(), minlength=256)
-    return {
-        "rgb_histograms": np.stack([np.bincount(channel.ravel(), minlength=256) for channel in (red, green, blue)]),
-        "luminance_histogram": luminance_histogram,
-        "luminance_quantiles": np.quantile(luminance, [0.05, 0.5, 0.95]).tolist(),
-        "brightness": float(luminance.mean()),
-        "edge_strength": float((np.abs(np.diff(luminance, axis=0)).mean()
-                                + np.abs(np.diff(luminance, axis=1)).mean()) / 2),
-        "border_mean_rgb": border.mean(axis=0).tolist(),
-        "border_green_share": float(((border[:, 1] > border[:, 0]) & (border[:, 1] > border[:, 2])).mean()),
-        "dhash": image_hash,
-        "metadata_keys": metadata_keys,
-        "exif_tags": exif_tags,
-    }
-
-
-def connected_groups(rows, links):
-    parents = {row.image_id: row.image_id for row in rows}
-
-    def root(image_id):
-        if image_id not in parents:
-            raise ValueError(f"Unknown image in grouping: {image_id}")
-        while parents[image_id] != image_id:
-            parents[image_id] = parents[parents[image_id]]
-            image_id = parents[image_id]
-        return image_id
-
-    exact_links = [(row.image_id, row.representative_id) for row in rows if row.representative_id]
-    for left, right in [*exact_links, *links]:
-        first, second = sorted((root(left), root(right)))
-        parents[second] = first
-    return {image_id: f"group:{root(image_id)}" for image_id in sorted(parents)}
+def csv_bytes(records, columns):
+    stream = StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(records)
+    return stream.getvalue().encode("utf-8")
 
 
 def write_csv(path, records, columns):
@@ -481,234 +320,8 @@ def write_csv(path, records, columns):
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".csv-", dir=path.parent) as temp:
         staged = Path(temp) / "rows.csv"
-        with staged.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=columns, lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(records)
+        staged.write_bytes(csv_bytes(records, columns))
         staged.replace(path)
-
-
-def sync_reviews(path, cases, choices):
-    path = filesystem_path(path)
-    review_fields = ("decision", "reviewer", "rationale")
-    columns = [*cases[0], *review_fields] if cases else ["case_id", *review_fields]
-    if not path.exists():
-        write_csv(path, [case | dict.fromkeys(review_fields, "") for case in cases], columns)
-    with path.open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if reader.fieldnames != columns:
-            raise ValueError(f"Review columns differ from generated schema: {path}")
-        records = list(reader)
-    expected = {case["case_id"]: case for case in cases}
-    actual = {record["case_id"]: record for record in records}
-    if len(records) != len(actual) or actual.keys() != expected.keys():
-        raise ValueError(f"Review case IDs changed: {path}")
-    for case_id, record in actual.items():
-        if None in record or None in record.values():
-            raise ValueError(f"Review row has the wrong number of fields: {case_id}")
-        if any(record[key] != value for key, value in expected[case_id].items()):
-            raise ValueError(f"Review case evidence changed: {case_id}")
-        decision, reviewer, rationale = (record[key].strip() for key in review_fields)
-        if decision and (decision not in choices or not reviewer or not rationale):
-            raise ValueError(f"Review requires a valid decision, reviewer and rationale: {case_id}")
-        record.update(zip(review_fields, (decision, reviewer, rationale)))
-    return [actual[case["case_id"]] for case in cases]
-
-
-SPLIT_PERCENT = {"train": 70, "validation": 15, "test": 15}
-SPLIT_COLUMNS = ("dataset_id", "inventory_version", "split_version", "image_id", "relative_path",
-                 "label", "group_id", "file_sha256", "pixel_sha256", "split")
-SPLIT_ALGORITHM = "group-count-squared-deviation-v1"
-SPLIT_ATTEMPTS = 16
-
-
-def _identity_csv(path, digest):
-    """Hash and parse the same snapshot even if a file is replaced concurrently."""
-    content = filesystem_path(path).read_bytes()
-    if hashlib.sha256(content).hexdigest() != digest:
-        raise ValueError(f"Source SHA-256 mismatch: {path.name}")
-    rows = list(csv.DictReader(StringIO(content.decode("utf-8"), newline="")))
-    indexed = {row["image_id"]: row for row in rows}
-    if not rows or len(indexed) != len(rows) or "" in indexed:
-        raise ValueError(f"Missing or duplicate source image IDs: {path.name}")
-    return indexed
-
-
-def _eligible_split_rows(source, identity):
-    version = identity["inventory_version"]
-    inventory = _identity_csv(source / f"inventory-{version}.csv", identity["inventory_sha256"])
-    groups = _identity_csv(source / f"groups-{version}.csv", identity["groups_sha256"])
-    if inventory.keys() != groups.keys():
-        raise ValueError("Inventory and group image IDs differ")
-    eligible = {}
-    paths = set()
-    for image_id, row in sorted(inventory.items()):
-        if row["dataset_id"] != identity["dataset_id"] or row["inventory_version"] != version:
-            raise ValueError("Source release or inventory version mismatch")
-        if any(row[key] != groups[image_id][key] for key in ("group_id", "label", "disposition")):
-            raise ValueError("Reviewed group records disagree with inventory")
-        if row["disposition"] == "excluded" and row["reason_code"]:
-            continue
-        if row["disposition"] != "eligible" or row["label"] not in CLASSES or not row["group_id"]:
-            raise ValueError("Unresolved disposition, class or group")
-        relative = row["relative_path"]
-        if ("\\" in relative or ntpath.splitdrive(relative)[0] or
-                any(part in ("", ".", "..") for part in relative.split("/")) or relative.casefold() in paths):
-            raise ValueError("Unsafe or duplicate source path")
-        paths.add(relative.casefold())
-        if not all(_is_sha256(row[key]) for key in ("pixel_sha256", "file_sha256")):
-            raise ValueError("Missing or invalid content hash")
-        eligible[image_id] = {key: row[key] for key in SPLIT_COLUMNS if key not in ("split", "split_version")}
-    return eligible
-
-
-def _is_sha256(value):
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-
-
-def _allocate_groups(eligible, seed):
-    by_group = defaultdict(Counter)
-    totals = Counter()
-    for row in eligible.values():
-        by_group[row["group_id"]][row["label"]] += 1
-        totals[row["label"]] += 1
-    if any(sum(label in counts for counts in by_group.values()) < len(SPLIT_PERCENT) for label in CLASSES):
-        raise ValueError("Too few independent groups to cover each class in every split")
-
-    for attempt in range(SPLIT_ATTEMPTS):
-        rng = Random(seed + attempt)
-        ordered = sorted(by_group)
-        rng.shuffle(ordered)
-        ordered.sort(key=lambda group: -by_group[group].total())
-        counts = {split: Counter() for split in SPLIT_PERCENT}
-        assigned = {}
-        remaining_groups = Counter(label for group in ordered for label in by_group[group])
-        for group in ordered:
-            members = by_group[group]
-            remaining_groups.subtract(members.keys())
-            # The change in squared error is (error + group size)^2 - error^2.
-            # Normalize each term by its population to balance total and class counts.
-            def cost(split):
-                fraction = SPLIT_PERCENT[split] / 100
-                current = counts[split]
-                size = members.total()
-                delta = size * (2 * (current.total() - fraction * len(eligible)) + size) / len(eligible)
-                for label, n in members.items():
-                    delta += n * (2 * (current[label] - fraction * totals[label]) + n) / totals[label]
-                return delta
-
-            # Leave enough groups to cover the partitions still missing each class.
-            candidates = [
-                split for split in SPLIT_PERCENT
-                if all(sum(counts[other][label] == 0 for other in SPLIT_PERCENT if other != split)
-                       <= remaining_groups[label] for label in members)
-            ]
-            if not candidates:
-                break
-            rng.shuffle(candidates)
-            split = min(candidates, key=cost)
-            assigned[group] = split
-            counts[split].update(members)
-        if len(assigned) == len(by_group) and all(set(counts[split]) == set(CLASSES) for split in counts):
-            return assigned, seed + attempt
-    raise ValueError(f"Class coverage failed after {SPLIT_ATTEMPTS} seeded attempts; review group constraints")
-
-
-def _split_csv(records):
-    stream = StringIO(newline="")
-    writer = csv.DictWriter(stream, fieldnames=SPLIT_COLUMNS, lineterminator="\n")
-    writer.writeheader()
-    writer.writerows(records)
-    return stream.getvalue().encode("utf-8")
-
-
-def _audit_split(records, eligible, version):
-    seen = set()
-    by_class = {split: dict.fromkeys(CLASSES, 0) for split in SPLIT_PERCENT}
-    owners = {key: {} for key in ("group_id", "file_sha256", "pixel_sha256")}
-    for row in records:
-        image_id, split = row["image_id"], row["split"]
-        if image_id in seen or image_id not in eligible or split not in by_class:
-            raise ValueError("Duplicate, unknown or invalid split assignment")
-        source = eligible[image_id]
-        if row["split_version"] != version or any(row[key] != value for key, value in source.items()):
-            raise ValueError("Split row differs from its approved source")
-        seen.add(image_id)
-        for key, values in owners.items():
-            if values.setdefault(row[key], split) != split:
-                raise ValueError(f"Cross-split overlap in {key}")
-        by_class[split][row["label"]] += 1
-    if seen != eligible.keys() or any(0 in counts.values() for counts in by_class.values()):
-        raise ValueError("Missing eligible images or incomplete class coverage")
-    return by_class
-
-
-def _publish_immutable(path, content):
-    """Atomically publish complete bytes without replacing an existing identity."""
-    path = filesystem_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent) as directory:
-        staged = Path(directory) / "publish"
-        staged.write_bytes(content)
-        try:
-            if os.name == "nt":
-                os.rename(staged, path)  # Windows refuses to rename over an existing file.
-            else:
-                os.link(staged, path)
-        except FileExistsError:
-            if path.read_bytes() != content:
-                raise ValueError(f"Existing {path.name} differs; preserve it and review the discrepancy") from None
-
-
-def phase4_split(root, config, action, expected_sha256=None, regenerate=False):
-    """Generate, audit, explicitly freeze, or verify the reviewed local split."""
-    if action not in ("split", "audit", "freeze", "frozen"):
-        raise ValueError("Unknown split action")
-    root = Path(root).resolve()
-    identity = {key: config[key] for key in ("dataset_id", "inventory_version", "inventory_sha256", "groups_sha256")}
-    if not all(_is_sha256(value) for value in identity.values()) or type(config["seed"]) is not int:
-        raise ValueError("Expected approved SHA-256 identities and an integer seed")
-    identity.update(seed=config["seed"], algorithm=SPLIT_ALGORITHM, target_percent=SPLIT_PERCENT,
-                    max_attempts=SPLIT_ATTEMPTS)
-    version = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    base = root / "data" / "manifests" / identity["dataset_id"]
-    eligible = _eligible_split_rows(base / "phase3-v1", identity)
-    assigned, used_seed = _allocate_groups(eligible, identity["seed"])
-    canonical = _split_csv(row | {"split_version": version, "split": assigned[row["group_id"]]}
-                           for row in eligible.values())
-    manifest = base / "splits" / version / "split.csv"
-    if action == "split" and not regenerate:
-        _publish_immutable(manifest, canonical)
-    content = filesystem_path(manifest).read_bytes()
-    reader = csv.DictReader(StringIO(content.decode("utf-8"), newline=""))
-    if tuple(reader.fieldnames or ()) != SPLIT_COLUMNS:
-        raise ValueError("Split manifest schema differs")
-    per_class = _audit_split(reader, eligible, version)
-    if content != canonical:
-        raise ValueError("Manifest differs from canonical regeneration")
-    digest = hashlib.sha256(content).hexdigest()
-    counts = {split: sum(classes.values()) for split, classes in per_class.items()}
-    fractions = {split: count / len(eligible) for split, count in counts.items()}
-    report = dict(identity, split_version=version, sha256=digest, selected_seed=used_seed,
-                  counts=counts, per_class=per_class, actual_ratio=fractions,
-                  deviation={split: fractions[split] - percent / 100 for split, percent in SPLIT_PERCENT.items()},
-                  eligible_count=len(eligible), cross_split_overlap=dict.fromkeys(
-                      ("image_id", "group_id", "file_sha256", "pixel_sha256"), 0))
-    report_bytes = (json.dumps(report, sort_keys=True, indent=2) + "\n").encode()
-    evidence = root / "artifacts" / "data" / "phase4" / version
-    audit, marker = (filesystem_path(evidence / name) for name in ("audit.json", "frozen.json"))
-    if action == "audit":
-        _publish_immutable(audit, report_bytes)
-    if action in ("freeze", "frozen"):
-        if not audit.is_file() or audit.read_bytes() != report_bytes:
-            raise ValueError("Matching audit evidence required before freeze or downstream use")
-        if action == "freeze":
-            if digest != expected_sha256:
-                raise ValueError("Reviewed manifest SHA-256 required for freeze")
-            _publish_immutable(marker, report_bytes)
-        if not marker.is_file() or marker.read_bytes() != report_bytes:
-            raise ValueError("Matching frozen identity required before downstream use")
-    return report | {"manifest": str(manifest), "raw_root": str(root / "data" / "raw" / identity["dataset_id"] / "extracted")}
 
 
 def main():

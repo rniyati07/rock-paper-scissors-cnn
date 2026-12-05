@@ -1,10 +1,18 @@
 """TP-09 through TP-11 unit checks with temporary decoder fixtures."""
 
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
+
 import numpy as np
 from PIL import Image
 import pytest
 import tensorflow as tf
 
+from src.rps import artifacts, data_staging
+from src.rps.artifacts import PREPROCESSING, RELEASE, digest, json_bytes, load_json
+from src.rps.dataset import write_csv
 from src.rps.preprocessing import augment_image, make_dataset, preprocess
 
 
@@ -137,3 +145,101 @@ def test_preview_seed_repeats_and_inactive_transforms_are_identity():
     np.testing.assert_array_equal(image, augment_image(image, {}, 42))
     assert result.shape == image.shape and result.min() >= 0 and result.max() <= 1
     assert np.max(np.abs(result - image.numpy())) > 1e-4
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    config = load_json(repo / "configs/dataset/drgfreeman_rps_v1.json")
+    for name in (*data_staging.SOURCES, "requirements.txt"):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((repo / name).read_bytes())
+    raw = tmp_path / RELEASE / "source/extracted"
+    raw.mkdir(parents=True)
+    rows = []
+    for part in ("train", "validation", "test"):
+        for label in config["contract"]["class_mapping"]:
+            key = digest(f"{part}-{label}".encode())
+            name = key + ".png"
+            stream = BytesIO()
+            Image.new("RGB", (6, 4), tuple(bytes.fromhex(key[:6]))).save(stream, format="PNG")
+            data = stream.getvalue()
+            if part != "test":
+                (raw / name).write_bytes(data)
+            rows.append(dict(image_id=key, split=part, relative_path=name, label=label, group_id=key,
+                             file_sha256=digest(data)))
+    manifest = tmp_path / "split.csv"
+    write_csv(manifest, rows, list(rows[0]))
+    split = {"split_version": "fixture", "sha256": digest(manifest.read_bytes()), "manifest": str(manifest),
+             "counts": {"train": 3, "validation": 3, "test": 3}}
+    directory = tmp_path / PREPROCESSING / "previews/approved"
+    directory.mkdir(parents=True)
+    (directory / "grid.png").write_bytes(data)
+    identity = digest(json_bytes(config["contract"]))
+    preview = {
+        "contract": config["contract"], "contract_sha256": identity, "split_sha256": split["sha256"],
+        "preprocessing_sha256": digest((tmp_path / data_staging.SOURCES[1]).read_bytes()),
+        "preview_files": {"grid.png": digest(data)},
+    }
+    (directory / "preview_summary.json").write_bytes(json_bytes(preview))
+    return tmp_path, config, split, identity, rows
+
+
+def test_contract_requires_matching_preview_and_owner_digest(workspace):
+    root, config, split, identity, _ = workspace
+    with pytest.raises(FileNotFoundError):
+        data_staging.contract_record(root, config, split)
+    with pytest.raises(ValueError, match="Reviewed preview"):
+        data_staging.contract_record(root, config, split, "wrong")
+    path, original = data_staging.contract_record(root, config, split, identity)
+    assert data_staging.contract_record(root, config, split) == (path, original)
+    (root / PREPROCESSING / "previews/approved/grid.png").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="figure identity"):
+        data_staging.contract_record(root, config, split, identity)
+
+
+def test_verified_bundle_contains_only_development_data(workspace, monkeypatch):
+    root, config, split, identity, rows = workspace
+    data_staging.contract_record(root, config, split, identity)
+    monkeypatch.setattr(data_staging, "subprocess", SimpleNamespace(check_output=lambda *args, **kwargs: "fixture-revision"))
+    wrong_counts = split | {"counts": {"train": 4, "validation": 3}}
+    with pytest.raises(ValueError, match="counts differ"):
+        data_staging.stage(root, config, wrong_counts)
+    mapping = config["contract"]["class_mapping"]
+    examples = data_staging._examples(split["manifest"], mapping, seed=42)
+    assert examples == data_staging._examples(split["manifest"], mapping, seed=42)
+    assert [row["label"] for row in examples] == sorted(mapping, key=mapping.get)
+    assert all(row["split"] == "train" for row in examples)
+
+    audit = data_staging.stage(root, config, split)
+    archive = Path(audit["archive"])
+    hosted = root / "hosted"
+    with ZipFile(archive) as bundle:
+        bundle.extractall(hosted)
+        names = set(bundle.namelist())
+    assert {name for name in names if name.startswith("images/")} == {
+        f"images/{r['image_id']}.png" for r in rows if r["split"] != "test"
+    }
+    assert audit["counts"] == {"train": 3, "validation": 3}
+    with pytest.raises(ValueError, match="Uploaded ZIP"):
+        data_staging.verify_stage(hosted, archive, "wrong")
+    report = data_staging.verify_stage(hosted, archive, audit["archive_sha256"])
+    assert report["status"] == "passed"
+    assert report["shape"] == [config["contract"]["height"], config["contract"]["width"], 3]
+    assert report["dtype"] == "float32"
+    assert report["max_abs_difference"] <= 1e-5
+    unexpected = hosted / "unfiltered.csv"
+    unexpected.touch()
+    with pytest.raises(ValueError, match="Unexpected extracted"):
+        data_staging.verify_stage(hosted, archive, audit["archive_sha256"])
+    unexpected.unlink()
+    (hosted / "development.csv").write_text("changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="Content mismatch"):
+        data_staging.verify_stage(hosted, archive, audit["archive_sha256"])
+
+
+def test_rejects_incompatible_hosted_dependencies(monkeypatch):
+    monkeypatch.setattr(artifacts, "version", lambda name: "incompatible")
+    with pytest.raises(ValueError, match="Package mismatch"):
+        data_staging.runtime(dict.fromkeys(data_staging.PACKAGES, "expected"))

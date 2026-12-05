@@ -1,6 +1,7 @@
 """Prepare approved inputs locally and train registered models in hosted Colab."""
 
 import argparse
+from collections import Counter
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -17,18 +18,27 @@ from time import perf_counter
 from uuid import uuid4
 from zipfile import ZipFile, ZipInfo
 
-from .dataset import filesystem_path, sha256_file
-from .phase4 import digest, json_bytes, load_json
+from .artifacts import (
+    BASELINE_CONFIG, CLASSES, CPU, DATA_CONFIG, DEVELOPMENT_STAGE, REPOSITORY, VALIDATION_STAGE_SHA256, LEGACY_APPROVAL_SOURCE, LEGACY_DEVELOPMENT_STAGE, _check_hashes, _object,
+    digest, extract_verified, filesystem_path, is_sha256, json_bytes, load_json, sha256_file,
+)
 
 
-SOURCE_FILES = (
+LEGACY_BASELINE_SOURCE = "configs/baseline.json"
+LEGACY_SOURCE_FILES = (
     "src/rps/train.py", "src/rps/evaluate.py", "src/rps/artifacts.py", "src/rps/model.py",
     "src/rps/phase4.py", "src/rps/preprocessing.py", "src/rps/dataset.py",
-    "configs/baseline.json", "requirements.txt",
+    LEGACY_BASELINE_SOURCE, "requirements.txt",
+)
+SOURCE_FILES = (
+    "src/rps/train.py", "src/rps/evaluate.py", "src/rps/artifacts.py", "src/rps/model.py",
+    "src/rps/data_staging.py", "src/rps/preprocessing.py", "src/rps/dataset.py",
+    BASELINE_CONFIG.as_posix(), "requirements.txt",
 )
 PACKAGES = ("tensorflow", "keras", "numpy", "Pillow", "matplotlib")
 BASELINE_SHA256 = "63359de76afd209615482072b156ee4d480b6a1e0174fa6ad4b7db53adaa2e3b"
 MODEL_SOURCE_SHA256 = "67b8a4301a4f42f7966451d72b12fbcea6312e591d351f341625cf14a604c009"
+ACTIVE_MODEL_SOURCE_SHA256 = "5e509ca1571469aad79a1782412a5e5d3f200741a3b58a7785fed5874a7b2346"
 COUNTS = {"train": 1531, "validation": 329}
 HISTORY_FIELDS = (
     "epoch", "train_loss", "train_accuracy", "val_loss", "val_accuracy", "val_macro_f1",
@@ -53,31 +63,112 @@ def prepare(config_path, stage_audit_path, output_dir):
     return _prepare_source(config_path, stage_audit_path, output_dir)
 
 
+TRANSLATION_PNG = "translation_preview.png"
+TRANSLATION_JSON = "translation_preview.json"
+TRANSLATION_SEED = 42
+TRAIN_PER_CLASS = 2
+TRANSLATION_NEAR_BOUND = 0.9
+
+
+def _approved_inputs():
+    from .model import CLASS_MAPPING
+
+    baseline = load_json(REPOSITORY / BASELINE_CONFIG)
+    contract = load_json(REPOSITORY / DATA_CONFIG)["contract"]
+    if (baseline["stage_archive_sha256"] != VALIDATION_STAGE_SHA256
+            or digest(json_bytes(contract)) != baseline["contract_sha256"]
+            or contract["class_mapping"] != CLASS_MAPPING):
+        raise ValueError("Local configuration differs from the approved Phase 4 input contract")
+    return baseline, contract
+
+
+def _translation_draws():
+    import tensorflow as tf
+    from .model import TRANSLATION_SETTINGS
+
+    # Match augment_image's stateless RNG and pick the first near-bound draw in each quadrant.
+    quadrants = ((-1, -1), (-1, 1), (1, -1), (1, 1))
+    selected = {}
+    for step in range(20_000):
+        seed = [TRANSLATION_SEED, step]
+        draws = tf.random.stateless_uniform([6], seed, minval=-1., maxval=1.).numpy()
+        dx, dy = map(float, draws[2:4])
+        if min(abs(dx), abs(dy)) < TRANSLATION_NEAR_BOUND:
+            continue
+        quadrant = (1 if dx > 0 else -1, 1 if dy > 0 else -1)
+        selected.setdefault(quadrant, {"seed": seed,
+                                      "dx_fraction": dx * TRANSLATION_SETTINGS["translation_fraction"],
+                                      "dy_fraction": dy * TRANSLATION_SETTINGS["translation_fraction"]})
+        if len(selected) == len(quadrants):
+            return [selected[quadrant] for quadrant in quadrants]
+    raise ValueError("Could not find every near-bound translation quadrant")
+
+
+def _translation_identity(baseline):
+    from .model import TRANSLATION_ID, TRANSLATION_SETTINGS
+
+    return {
+        "schema_version": 1, "experiment_id": TRANSLATION_ID,
+        "stage_sha256": VALIDATION_STAGE_SHA256, "contract_sha256": baseline["contract_sha256"],
+        "split_sha256": baseline["split_sha256"], "settings": TRANSLATION_SETTINGS,
+    }
+
+
+def verify_translation_preview(directory, expected_preview_sha256):
+    """Check the reviewed preview bytes, frozen inputs and exact translation settings."""
+    import tensorflow as tf
+    from . import preprocessing
+
+    if not is_sha256(expected_preview_sha256):
+        raise ValueError("Supply the reviewed translation preview SHA-256")
+    directory = Path(directory)
+    baseline, _ = _approved_inputs()
+    payload = filesystem_path(directory / TRANSLATION_JSON).read_bytes()
+    checksum = digest(payload)
+    if checksum != expected_preview_sha256:
+        raise ValueError("Translation preview checksum mismatch")
+    preview = _object(payload, "translation preview")
+    expected = _translation_identity(baseline) | {
+        "split": "train", "seed": TRANSLATION_SEED, "images_per_class": TRAIN_PER_CLASS,
+        "near_bound_min_fraction_of_limit": TRANSLATION_NEAR_BOUND,
+        "preprocessing_sha256": sha256_file(preprocessing.__file__),
+    }
+    if (json_bytes({key: preview.get(key) for key in expected}) != json_bytes(expected)
+            or sha256_file(directory / TRANSLATION_PNG) != preview["preview_png_sha256"]):
+        raise ValueError("Reviewed translation preview bytes, inputs or settings changed")
+    selected = preview["selected"]
+    if (Counter(row["label"] for row in selected) != dict.fromkeys(CLASSES, TRAIN_PER_CLASS)
+            or len({row["image_id"] for row in selected}) != len(selected)
+            or any(row["split"] != "train" for row in selected)):
+        raise ValueError("Translation preview must show two distinct training images per class")
+    with tf.device(CPU):
+        if preview["draws"] != _translation_draws():
+            raise ValueError("Translation preview draws differ from the approved seed and bounds")
+    return checksum
+
+
 def prepare_experiment(config_path, stage_audit_path, output_dir, translation_approval_path=None):
     """Package one registered intervention against the approved baseline."""
-    from .artifacts import _object
-    from .experiments import APPROVAL_SOURCE, EXPERIMENT_SOURCE, TRANSLATION_ID, experiment_spec
+    from .model import APPROVAL_SOURCE, EXPERIMENT_SOURCE, TRANSLATION_ID, experiment_spec
 
     spec = experiment_spec(_object(filesystem_path(config_path).read_bytes(), "experiment configuration"))
     if (translation_approval_path is not None) != (spec["experiment_id"] == TRANSLATION_ID):
         raise ValueError("A translation preview approval is required for translate-001 only")
     extra = {EXPERIMENT_SOURCE: json_bytes(spec)}
     if translation_approval_path is not None:
-        from .experiments import translation_approval
-        from .phase8_probes import verify_translation_preview
+        from .model import translation_approval
 
         approval_path = filesystem_path(translation_approval_path)
         approval_bytes = approval_path.read_bytes()
-        baseline = load_json(Path("configs/baseline.json"))
+        baseline = load_json(BASELINE_CONFIG)
         approval = translation_approval(_object(approval_bytes, "translation preview approval"), baseline)
         verify_translation_preview(approval_path.parent, approval["preview_sha256"])
         extra[APPROVAL_SOURCE] = approval_bytes
-    return _prepare_source(Path("configs/baseline.json"), stage_audit_path, output_dir, extra)
+    return _prepare_source(BASELINE_CONFIG, stage_audit_path, output_dir, extra)
 
 
 def _experiment_record(baseline, spec_bytes, approval_bytes):
-    from .artifacts import _object
-    from .experiments import TRANSLATION_ID, effective_config, experiment_spec, translation_approval
+    from .model import TRANSLATION_ID, effective_config, experiment_spec, translation_approval
 
     spec = experiment_spec(_object(spec_bytes, "experiment specification"))
     if spec_bytes != json_bytes(spec):
@@ -108,37 +199,39 @@ def _write_source_zip(target, sources, index_data, *, experiment):
             bundle.writestr(member, content)
 
 
-def _prepare_source(config_path, stage_audit_path, output_dir, extra=None):
-    config_path = filesystem_path(config_path)
-    config = load_json(config_path)
+def _approved_baseline(content):
+    config = _object(content, "baseline configuration")
     if digest(json_bytes(config)) != BASELINE_SHA256:
         raise ValueError("Configuration differs from the approved Phase 5 baseline")
+    return config
+
+
+def _prepare_source(config_path, stage_audit_path, output_dir, extra=None):
+    baseline_bytes = filesystem_path(config_path).read_bytes()
+    config = _approved_baseline(baseline_bytes)
     stage_audit_path = filesystem_path(stage_audit_path)
     audit = load_json(stage_audit_path)
-    archive = stage_audit_path.with_name("phase4-stage.zip")
+    archive = stage_audit_path.with_name(DEVELOPMENT_STAGE)
     for key in ("split_sha256", "contract_sha256"):
         if audit[key] != config[key]:
             raise ValueError(f"Phase 4 {key} differs from the baseline")
-    if audit["counts"] != COUNTS or audit["archive"] != archive.name:
+    if audit["counts"] != COUNTS or audit["archive"] not in {archive.name, LEGACY_DEVELOPMENT_STAGE}:
         raise ValueError("Expected the approved train/validation staging audit")
     if sha256_file(archive) != config["stage_archive_sha256"] or audit["archive_sha256"] != config["stage_archive_sha256"]:
         raise ValueError("Phase 4 archive checksum mismatch")
     root = Path.cwd()
-    sources = {name: filesystem_path(root / name).read_bytes() for name in SOURCE_FILES if name != "configs/baseline.json"}
-    sources["configs/baseline.json"] = config_path.read_bytes()
-    if digest(json_bytes(json.loads(sources["configs/baseline.json"]))) != BASELINE_SHA256:
-        raise ValueError("Baseline configuration changed while preparing the source bundle")
+    sources = {name: baseline_bytes if name == BASELINE_CONFIG.as_posix() else filesystem_path(root / name).read_bytes()
+               for name in SOURCE_FILES}
     experiment_identity = {}
     if extra is not None:
-        from .experiments import APPROVAL_SOURCE, EXPERIMENT_MODULE, EXPERIMENT_SOURCE
+        from .model import APPROVAL_SOURCE, EXPERIMENT_SOURCE
 
         _, experiment_identity = _experiment_record(config, extra[EXPERIMENT_SOURCE], extra.get(APPROVAL_SOURCE))
         experiment_identity.update(counts=COUNTS, split_sha256=config["split_sha256"],
                                    contract_sha256=config["contract_sha256"])
         sources.update(extra)
-        sources[EXPERIMENT_MODULE] = filesystem_path(root / EXPERIMENT_MODULE).read_bytes()
     hashes = {name: digest(content) for name, content in sources.items()}
-    if (hashes["src/rps/model.py"] != MODEL_SOURCE_SHA256
+    if (hashes["src/rps/model.py"] != ACTIVE_MODEL_SOURCE_SHA256
             or hashes["src/rps/preprocessing.py"] != audit["source_sha256"]["src/rps/preprocessing.py"]):
         raise ValueError("Approved model or preprocessing source checksum mismatch")
     revision = subprocess.check_output(
@@ -152,10 +245,10 @@ def _prepare_source(config_path, stage_audit_path, output_dir, extra=None):
     output_dir = filesystem_path(output_dir)
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(exist_ok=False)
-    source_archive = output_dir / ("phase8-source.zip" if extra is not None else "phase6-source.zip")
+    source_archive = output_dir / "source.zip"
     _write_source_zip(source_archive, sources, json_bytes(index), experiment=extra is not None)
     report = index | {"source_archive_sha256": sha256_file(source_archive), "data_archive": str(archive)}
-    atomic_bytes(output_dir / "input-audit.json", json_bytes(report))
+    atomic_bytes(output_dir / "input_audit.json", json_bytes(report))
     return report
 
 
@@ -165,21 +258,24 @@ def preflight(source_root, source_sha256, archive, expected, data_root):
 
 
 def _preflight(source_root, source_sha256, archive, expected, data_root):
-    from .artifacts import _check_hashes, _object, extract_verified
-    from .phase4 import verify_stage
+    from .data_staging import verify_stage
     from .preprocessing import validate_contract
 
     index_data = (source_root / "source.json").read_bytes()
     source = _object(index_data, "source manifest")
     _check_hashes(source.get("files"))
-    source_names = set(SOURCE_FILES)
+    legacy = LEGACY_BASELINE_SOURCE in source["files"]
+    source_names = set(LEGACY_SOURCE_FILES if legacy else SOURCE_FILES)
+    baseline_source = LEGACY_BASELINE_SOURCE if legacy else BASELINE_CONFIG.as_posix()
     candidate = "experiment_id" in source
     if candidate:
-        from .experiments import APPROVAL_SOURCE, EXPERIMENT_MODULE, EXPERIMENT_SOURCE, TRANSLATION_ID
+        from .model import APPROVAL_SOURCE, EXPERIMENT_SOURCE, LEGACY_EXPERIMENT_MODULE, TRANSLATION_ID
 
-        source_names.update({EXPERIMENT_MODULE, EXPERIMENT_SOURCE})
+        source_names.add(EXPERIMENT_SOURCE)
+        if legacy:
+            source_names.add(LEGACY_EXPERIMENT_MODULE)
         if source["experiment_id"] == TRANSLATION_ID:
-            source_names.add(APPROVAL_SOURCE)
+            source_names.add(LEGACY_APPROVAL_SOURCE if legacy else APPROVAL_SOURCE)
     if set(source["files"]) != source_names:
         raise ValueError("Unexpected source bundle membership")
     sources = {}
@@ -188,15 +284,17 @@ def _preflight(source_root, source_sha256, archive, expected, data_root):
         if digest(content) != checksum:
             raise ValueError(f"Source file checksum mismatch: {name}")
         sources[name] = content
-    config = _object(sources["configs/baseline.json"], "baseline configuration")
-    if digest(json_bytes(config)) != BASELINE_SHA256 or source["config_sha256"] != BASELINE_SHA256:
+    config = _approved_baseline(sources[baseline_source])
+    if source["config_sha256"] != BASELINE_SHA256:
         raise ValueError("Approved baseline configuration is required")
-    if source["files"]["src/rps/model.py"] != MODEL_SOURCE_SHA256:
+    expected_model = MODEL_SOURCE_SHA256 if legacy else ACTIVE_MODEL_SOURCE_SHA256
+    if source["files"]["src/rps/model.py"] != expected_model:
         raise ValueError("Approved Phase 5 model source is required")
     experiment, experiment_identity = None, {}
     if candidate:
         experiment, experiment_identity = _experiment_record(
-            config, sources[EXPERIMENT_SOURCE], sources.get(APPROVAL_SOURCE),
+            config, sources[EXPERIMENT_SOURCE],
+            sources.get(LEGACY_APPROVAL_SOURCE if legacy else APPROVAL_SOURCE),
         )
         expected_source = experiment_identity | {
             "counts": COUNTS, "split_sha256": config["split_sha256"], "contract_sha256": config["contract_sha256"],
@@ -269,10 +367,10 @@ def commit_epoch(directory, model, record):
     """A published JSON record commits a verified checkpoint and its epoch metrics."""
     if int(model.optimizer.iterations.numpy()) != record["optimizer_iterations"]:
         raise ValueError("Optimizer update count differs from the epoch record")
-    marker = directory / f"epoch-{record['epoch']:02}.json"
+    marker = directory / f"epoch_{record['epoch']:02}.json"
     if marker.exists():
         raise FileExistsError(f"Epoch is already committed: {marker.name}")
-    path = directory / f"epoch-{record['epoch']:02}-{uuid4().hex[:10]}.keras"
+    path = directory / f"epoch_{record['epoch']:02}_{uuid4().hex[:10]}.keras"
     with TemporaryDirectory() as temp:
         local = Path(temp) / path.name
         model.save(local)
@@ -293,12 +391,14 @@ def commit_epoch(directory, model, record):
 
 def completed_epochs(directory, limit, steps):
     # An orphan .keras file is preserved for inspection and never advances the epoch.
+    if any(directory.glob("epoch-*.json")):
+        raise ValueError("Legacy checkpoint markers require the matching archived training source")
     records = []
-    for marker in sorted(directory.glob("epoch-*.json")):
+    for marker in sorted(directory.glob("epoch_*.json")):
         record = load_json(marker)
         epoch = len(records) + 1
         checkpoint = directory / record["checkpoint"]
-        if (record["epoch"] != epoch or epoch > limit or marker.name != f"epoch-{epoch:02}.json"
+        if (record["epoch"] != epoch or epoch > limit or marker.name != f"epoch_{epoch:02}.json"
                 or checkpoint.name != record["checkpoint"]
                 or record["optimizer_iterations"] != steps * epoch
                 or sha256_file(checkpoint) != record["checkpoint_sha256"]):
@@ -349,7 +449,8 @@ def export_run(directory, data_root, config_path, contract, validation_rows, rec
 
     best, final = best_epoch(records), records[-1]
     config = load_json(config_path)
-    if sha256_file(config_path) != metadata["source_files"]["configs/baseline.json"]:
+    baseline_source = LEGACY_BASELINE_SOURCE if LEGACY_BASELINE_SOURCE in metadata["source_files"] else BASELINE_CONFIG.as_posix()
+    if sha256_file(config_path) != metadata["source_files"][baseline_source]:
         raise ValueError("Baseline configuration changed during execution")
     run = metadata | {
         "status": "complete", "completed_epochs": len(records), "best_epoch": best["epoch"],
@@ -389,14 +490,14 @@ def export_run(directory, data_root, config_path, contract, validation_rows, rec
         files.update({
             "baseline.json": config_path,
             "best.keras": best_path, "final.keras": directory / "epochs" / final["checkpoint"],
-            "history.csv": directory / "history.csv", "learning-curves.png": directory / "learning-curves.png",
+            "history.csv": directory / "history.csv", "learning-curves.png": directory / "learning_curves.png",
             "contract.json": data_root / "contract.json", "reference.png": image,
             "recovery.json": directory / "recovery.json",
         })
-        export = directory / f"{metadata['run_id']}-export.zip"
+        export = directory / f"{directory.name}_export.zip"
         if export.exists():
             # Preserve an earlier export if the runtime stopped before its completion record.
-            export = directory / f"{metadata['run_id']}-recovered-{uuid4().hex[:10]}-export.zip"
+            export = directory / f"{directory.name}_recovered_{uuid4().hex[:10]}_export.zip"
         checksum = write_bundle(export, files, experiment=experiment is not None)
     atomic_bytes(directory / "run.json", json_bytes(run | {"export_file": export.name, "export_sha256": checksum}))
     print(f"Best epoch {best['epoch']} with validation macro F1 {best['validation']['macro_f1']:.6f}", flush=True)
@@ -416,11 +517,11 @@ def train(source_root, source_sha256, archive, expected, data_root, directory, m
     identity["runtime"]["device"] = "/GPU:0" if hardware else "/CPU:0"
     if hardware:
         identity["runtime"]["accelerator"] = tf.config.experimental.get_device_details(hardware[0]).get("device_name")
-    identity["run_id"] = directory.name
+    identity["run_id"] = directory.name.replace("_", "-")
     settings = config["training"]
     train_contract = contract
     if experiment is not None:
-        from .experiments import build_experiment_model, require_t4
+        from .model import build_experiment_model, require_t4
 
         require_t4(identity["runtime"])
         if identity["run_id"] != identity["experiment_id"]:
@@ -502,8 +603,9 @@ def train(source_root, source_sha256, archive, expected, data_root, directory, m
             write_history(directory, records)
             print(f"Epoch {epoch}: val_loss={metrics['loss']:.6f} val_accuracy={metrics['accuracy']:.6f} "
                   f"val_macro_f1={metrics['macro_f1']:.6f} ({metrics['count']} images)", flush=True)
-        plot_history(directory / "learning-curves.png", records)
-        export_run(directory, data_root, source_root / "configs/baseline.json", contract,
+        plot_history(directory / "learning_curves.png", records)
+        baseline_source = LEGACY_BASELINE_SOURCE if LEGACY_BASELINE_SOURCE in identity["source_files"] else BASELINE_CONFIG
+        export_run(directory, data_root, source_root / baseline_source, contract,
                    validation_rows, records, metadata, experiment)
     except (Exception, KeyboardInterrupt) as error:
         status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"

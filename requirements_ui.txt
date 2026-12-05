@@ -1,0 +1,2 @@
+# Optional local UI dependency. Install with requirements.txt.
+gradio==6.33.0

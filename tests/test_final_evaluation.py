@@ -8,9 +8,10 @@ from PIL import Image
 import pytest
 
 from src.rps import final_evaluation as final
-from src.rps.dataset import SPLIT_COLUMNS, write_csv
-from src.rps.phase4 import digest, json_bytes
-from src.rps.phase8 import PROVISIONAL_TARGETS
+from src.rps.data_staging import SPLIT_COLUMNS
+from src.rps.dataset import write_csv
+from src.rps.data_staging import digest, json_bytes
+from src.rps.artifacts import PROVISIONAL_TARGETS
 from src.rps.preprocessing import make_dataset
 
 
@@ -61,22 +62,22 @@ def test_invalid_gate_does_not_open_reserve(tmp_path, monkeypatch, signed_gate, 
 
     monkeypatch.setattr(final, "_verified_development", verified_development)
     monkeypatch.setattr(final, "_load_reserve", unexpected)
-    output = tmp_path / "artifacts/model/phase9/attempt"
+    output = tmp_path / "artifacts/evaluation/final/attempt"
     with pytest.raises(ValueError):
         final.run_evaluation(approval, selection, approval.with_name("bundle"), approval.with_name("stage"),
                              output, "Fixture reserve authorization", repository=tmp_path)
-    assert not (output / "reserve-start.json").exists()
+    assert not (output / "reserve_start.json").exists()
     assert (output / "failure.json").is_file()
 
 
 def test_artifact_inputs_cannot_point_to_reserve_paths(tmp_path, signed_gate):
     approval, selection, _ = signed_gate
-    output = tmp_path / "artifacts/model/phase9/attempt"
+    output = tmp_path / "artifacts/evaluation/final/attempt"
     with pytest.raises(ValueError, match="local artifacts directory"):
         final.run_evaluation(approval, selection, tmp_path / "data" / "reserved.png",
                              approval.with_name("stage"), output,
                              "Fixture reserve authorization", repository=tmp_path)
-    assert not (output / "reserve-start.json").exists()
+    assert not (output / "reserve_start.json").exists()
 
 
 @pytest.fixture
@@ -97,7 +98,7 @@ def reserve(tmp_path):
             "group_id": str(index), "file_sha256": digest(path.read_bytes()), "pixel_sha256": "f" * 64,
             "split": "test",
         })
-    return archive, tmp_path / "split.csv", raw, split, rows
+    return archive, tmp_path / "assignments.csv", raw, split, rows
 
 
 def write_manifest(reserve):
@@ -150,7 +151,7 @@ def test_reserve_rejects_mismatches(reserve, case, message):
 def test_saved_predictions_reconcile_in_manifest_order(tmp_path):
     rows = [{"image_id": str(i), "label": label} for i, label in enumerate(MAPPING)]
     scores = np.array([[0.8, 0.1, 0.1], [0.5, 0.4, 0.1], [0.1, 0.1, 0.8]])
-    records = final._prediction_rows(rows, scores)
+    records = final.prediction_rows(rows, scores)
     path = tmp_path / "predictions.csv"
     write_csv(path, records, final.PREDICTION_COLUMNS)
     metrics = final._saved_metrics(path, rows)
@@ -180,9 +181,9 @@ def test_benchmark_verification_accepts_windows_branding_and_requires_all_calls(
     assert not final._benchmark_verified(timing | {"processor": "12th Gen Intel(R) Core(TM) i5-1235U"}, latency)
 
 
-@pytest.mark.parametrize("marker", ["completed.json", "reserve-start.json"])
+@pytest.mark.parametrize("marker", ["completed.json", "reserve_start.json"])
 def test_existing_complete_or_interrupted_output_is_preserved(tmp_path, marker):
-    output = tmp_path / "artifacts/model/phase9/attempt"
+    output = tmp_path / "artifacts/evaluation/final/attempt"
     output.mkdir(parents=True)
     record = output / marker
     record.write_bytes(b"prior evidence")
@@ -194,7 +195,7 @@ def test_existing_complete_or_interrupted_output_is_preserved(tmp_path, marker):
 def test_error_gallery_uses_verified_bytes(tmp_path, reserve):
     rows, images = final._load_reserve(*write_manifest(reserve))
     scores = np.asarray([[0.1, 0.8, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]])
-    predictions = final._prediction_rows(rows, scores)
+    predictions = final.prediction_rows(rows, scores)
     path = reserve[2] / rows[0]["relative_path"]
     stream = BytesIO()
     Image.new("RGB", (2, 2), color="red").save(stream, format="PNG")
@@ -212,7 +213,7 @@ def test_error_gallery_uses_verified_bytes(tmp_path, reserve):
 
 def test_interrupted_reserve_access_is_recorded_without_completion(tmp_path, monkeypatch, signed_gate):
     approval, selection, identities = signed_gate
-    output = tmp_path / "artifacts/model/phase9/attempt"
+    output = tmp_path / "artifacts/evaluation/final/attempt"
     monkeypatch.setattr(final, "_verified_development",
                         lambda *args: nullcontext((identities,) + (tmp_path / "fixture",) * 7))
     monkeypatch.setattr(final, "_frozen_inputs", lambda *args: ({}, ""))
@@ -220,7 +221,7 @@ def test_interrupted_reserve_access_is_recorded_without_completion(tmp_path, mon
     monkeypatch.setattr(final, "_development_checks", lambda *args: {})
 
     def interrupted(*args):
-        assert (output / "reserve-start.json").is_file()
+        assert (output / "reserve_start.json").is_file()
         raise KeyboardInterrupt
 
     monkeypatch.setattr(final, "_load_reserve", interrupted)

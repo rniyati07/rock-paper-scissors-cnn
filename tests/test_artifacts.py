@@ -7,7 +7,8 @@ from zipfile import ZipFile
 import pytest
 
 from src.rps import artifacts
-
+from src.rps.artifacts import comparison_member, record_name
+from src.rps.evaluate import validate_export_history
 
 def checksum(content):
     return hashlib.sha256(content).hexdigest()
@@ -145,9 +146,28 @@ def test_durable_epoch_history_links_best_and_final_checkpoints(tmp_path):
            "best_validation": validation}
     training = {"batch_size": 32, "epochs": 2}
     files = {"best.keras": checksum(b"epoch 1"), "final.keras": checksum(b"epoch 2")}
-    artifacts._validate_history(tmp_path, run, training, files)
+    validate_export_history(tmp_path, run, training, files)
 
     with pytest.raises(ValueError, match="best_epoch"):
-        artifacts._validate_history(tmp_path, run | {"best_epoch": 2}, training, files)
+        validate_export_history(tmp_path, run | {"best_epoch": 2}, training, files)
     with pytest.raises(ValueError, match="best.keras"):
-        artifacts._validate_history(tmp_path, run, training, files | {"best.keras": checksum(b"epoch 2")})
+        validate_export_history(tmp_path, run, training, files | {"best.keras": checksum(b"epoch 2")})
+
+
+def test_relocated_comparison_member_preserves_record_key(tmp_path):
+    directory = tmp_path / "comparison"
+    path = directory / "baseline_001" / "learning_curves.png"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert comparison_member(directory, "baseline-001/learning-curves.png") == path
+
+
+@pytest.mark.parametrize("name", ["../metrics.json", "C:/metrics.json", "run\\metrics.json", "/metrics.json"])
+def test_relocated_comparison_member_rejects_unsafe_names(tmp_path, name):
+    with pytest.raises(ValueError):
+        comparison_member(tmp_path, name)
+
+
+def test_preview_record_resolves_original_hashed_filename():
+    assert record_name(f"augmentation-{'f' * 64}.png") == "augmentation.png"
+    assert record_name("preview-summary.json") == "preview_summary.json"

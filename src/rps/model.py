@@ -1,22 +1,12 @@
-"""Build the untrained baseline and record owner-run CPU smoke evidence."""
+"""Build and validate the baseline and registered experiment models."""
 
-import argparse
-import csv
-import hashlib
-import io
-import json
-from pathlib import Path
-import platform
-import subprocess
-from tempfile import TemporaryDirectory
-from zipfile import ZipFile
+from copy import deepcopy
+import re
 
 import numpy as np
 import tensorflow as tf
 
-from .dataset import filesystem_path, sha256_file
-from .phase4 import digest, json_bytes, load_json
-from .preprocessing import validate_contract
+from .artifacts import json_bytes
 
 
 INPUT_SHAPE = (96, 144, 3)
@@ -60,50 +50,6 @@ def build_model(config):
     return model
 
 
-def training_reference(stage_audit_path, config):
-    """Read the verified Phase 4 training tensor without opening local dataset files."""
-    stage_audit_path = filesystem_path(stage_audit_path)
-    audit = load_json(stage_audit_path)
-    archive = stage_audit_path.with_name("phase4-stage.zip")
-    if (audit["archive"] != archive.name or audit["archive_sha256"] != config["stage_archive_sha256"]
-            or audit["split_sha256"] != config["split_sha256"]
-            or audit["contract_sha256"] != config["contract_sha256"]):
-        raise ValueError("Staging audit differs from the approved Phase 4 identities")
-    with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != audit["archive_sha256"]:
-            raise ValueError("Phase 4 staging ZIP checksum mismatch")
-        stream.seek(0)
-        with ZipFile(stream) as bundle:
-            index = json.loads(bundle.read("stage.json"))
-            approved = json.loads(bundle.read("contract.json"))
-            manifest = bundle.read("development.csv")
-            reference = bundle.read("reference.npy")
-    contract = approved["contract"]
-    validate_contract(contract)
-    if (digest(json_bytes(contract)) != config["contract_sha256"]
-            or approved["contract_sha256"] != config["contract_sha256"]
-            or index["contract_sha256"] != config["contract_sha256"]
-            or approved["split_sha256"] != config["split_sha256"]
-            or index["split_sha256"] != config["split_sha256"]
-            or (contract["height"], contract["width"], 3) != tuple(config["input_shape"])
-            or contract["class_mapping"] != config["class_mapping"]):
-        raise ValueError("Staged preprocessing contract or split differs from the approved identities")
-    if (digest(manifest) != audit["manifest_sha256"]
-            or digest(manifest) != index["files"]["development.csv"]
-            or digest(reference) != index["files"]["reference.npy"]):
-        raise ValueError("Staged manifest or reference tensor checksum mismatch")
-    rows = list(csv.DictReader(io.StringIO(manifest.decode("utf-8"), newline="")))
-    ref_rows = [row for row in rows if row["image_id"] == index["reference_id"]]
-    if (any(row["split"] not in {"train", "validation"} for row in rows)
-            or len(ref_rows) != 1 or ref_rows[0]["split"] != "train"):
-        raise ValueError("Expected a unique training reference in the development-only manifest")
-    array = np.load(io.BytesIO(reference), allow_pickle=False)
-    if (array.shape != INPUT_SHAPE or array.dtype != np.float32 or not np.isfinite(array).all()
-            or array.min() < 0 or array.max() > 1):
-        raise ValueError("Expected a finite 96 × 144 × 3 float32 reference tensor in [0, 1]")
-    return array[None], CLASS_MAPPING[ref_rows[0]["label"]], index["reference_id"]
-
-
 def signature(model):
     return {
         "input_shape": list(model.input_shape), "output_shape": list(model.output_shape),
@@ -121,70 +67,88 @@ def checked_scores(model, inputs):
     return scores
 
 
-def smoke(config_path, stage_audit_path, output_dir):
-    """Verify one fixed development input and publish an untrained .keras artifact."""
-    config = load_json(filesystem_path(config_path))
-    inputs, label, reference_id = training_reference(stage_audit_path, config)
-    evidence_dir = filesystem_path(output_dir)
-    evidence_dir.parent.mkdir(parents=True, exist_ok=True)
-    if evidence_dir.exists():
-        raise FileExistsError(f"Evidence already exists at {output_dir}. Use a new output directory.")
-    with TemporaryDirectory(dir=evidence_dir.parent) as work:
-        staged = Path(work) / "evidence"
-        staged.mkdir()
-        model_path = staged / "untrained.keras"
-        with tf.device("/CPU:0"):
-            model = build_model(config)
-            repeated = build_model(config)
-            if any(not np.array_equal(left, right)
-                   for left, right in zip(model.get_weights(), repeated.get_weights(), strict=True)):
-                raise ValueError("Baseline initialization differs for the same seed")
-            before = checked_scores(model, inputs)
-            loss = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=False)
-            loss_value = float(loss(np.array([label], dtype=np.int32), before))
-            if not np.isfinite(loss_value):
-                raise ValueError("Sparse categorical cross-entropy returned a non-finite value")
-            model.save(model_path)
-            restored = tf.keras.models.load_model(model_path, compile=False, safe_mode=True)
-            after = checked_scores(restored, inputs)
-        delta = float(np.max(np.abs(before - after)))
-        if (signature(model) != signature(restored) or not np.array_equal(before.argmax(1), after.argmax(1))
-                or delta > TOLERANCE):
-            raise ValueError(f"Saved untrained model failed reload parity. Maximum score difference {delta}")
-        summary = ["Untrained baseline serialization smoke artifact"]
-        model.summary(print_fn=summary.append)
-        (staged / "summary.txt").write_text("\n".join(summary) + "\n", encoding="utf-8")
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        report = {
-            "artifact": model_path.name, "artifact_type": "untrained_serialization_smoke",
-            "artifact_sha256": sha256_file(model_path), "config_sha256": digest(json_bytes(config)),
-            "model_source_sha256": sha256_file(Path(__file__)), "git_head": revision,
-            "split_sha256": config["split_sha256"], "contract_sha256": config["contract_sha256"],
-            "stage_archive_sha256": config["stage_archive_sha256"], "reference_id": reference_id,
-            "seed": config["seed"], "class_mapping": config["class_mapping"],
-            "runtime": {"python": platform.python_version(), "tensorflow": tf.__version__, "keras": tf.keras.version(),
-                        "numpy": np.__version__, "device": "/CPU:0"},
-            "TP-12": {"signatures": signature(model), "trainable_parameters": model.count_params(),
-                      "reproducible_initialization": True, "reference_scores": before[0].tolist(),
-                      "reference_sparse_loss": loss_value, "softmax_sum_tolerance": TOLERANCE},
-            "TP-13": {"max_abs_score_difference": delta, "tolerance": TOLERANCE,
-                      "top_class_index": int(after[0].argmax()), "reload_signatures": signature(restored)},
-        }
-        (staged / "smoke.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        staged.rename(evidence_dir)
-    return report
+GAP_ID = "gap-001"
+TRANSLATION_ID = "translate-001"
+GAP_PARAMETERS = 11739
+TRANSLATION_SETTINGS = {
+    "rotation_degrees": 0,
+    "translation_fraction": 0.04,
+    "zoom_fraction": 0,
+    "brightness_delta": 0,
+    "horizontal_flip": False,
+}
+_REGISTERED = {
+    GAP_ID: {"experiment_id": GAP_ID, "factor": "pooling", "value": "global_average"},
+    TRANSLATION_ID: {
+        "experiment_id": TRANSLATION_ID, "factor": "translation_fraction",
+        "value": TRANSLATION_SETTINGS["translation_fraction"],
+    },
+}
+EXPERIMENT_SOURCE = "configs/experiment.json"
+APPROVAL_SOURCE = "configs/translation_preview_approval.json"
+LEGACY_EXPERIMENT_MODULE = "src/rps/experiments.py"
+EXPERIMENT_MODULE = "src/rps/model.py"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("smoke", help="Save and reload an untrained CPU model")
-    command.add_argument("--config", type=Path, required=True)
-    command.add_argument("--stage-audit", type=Path, required=True)
-    command.add_argument("--output-dir", type=Path, required=True)
-    args = parser.parse_args()
-    print(json.dumps(smoke(args.config, args.stage_audit, args.output_dir), indent=2))
+def experiment_spec(spec):
+    """Require one registered experiment with no additional settings."""
+    if not isinstance(spec, dict) or not isinstance(spec.get("experiment_id"), str):
+        raise ValueError("Expected a registered Phase 8 experiment specification")
+    expected = _REGISTERED.get(spec["experiment_id"])
+    if expected is None or json_bytes(spec) != json_bytes(expected):
+        raise ValueError("Phase 8 experiment differs from its registered factor and value")
+    return expected.copy()
 
 
-if __name__ == "__main__":
-    main()
+def effective_config(baseline, spec):
+    """Resolve the only approved changes against the frozen configuration."""
+    resolved = deepcopy(baseline)
+    if experiment_spec(spec)["experiment_id"] == GAP_ID:
+        resolved["architecture"].update(pooling="global_average", trainable_parameters=GAP_PARAMETERS)
+    else:
+        resolved["training"].update(augmentation=True, augmentation_settings=TRANSLATION_SETTINGS.copy())
+    return resolved
+
+
+def translation_approval(approval, baseline):
+    """Verify the immutable preview approval and its development identities."""
+    if not isinstance(approval, dict):
+        raise ValueError("Translation requires an approved train-only preview record")
+    preview = approval.get("preview_sha256")
+    note = approval.get("approval_ref")
+    if (not isinstance(preview, str) or re.fullmatch(r"[0-9a-f]{64}", preview) is None
+            or not isinstance(note, str) or not note.strip()):
+        raise ValueError("Translation approval requires a preview SHA-256 and approval reference")
+    expected = {
+        "schema_version": 1, "experiment_id": TRANSLATION_ID,
+        "preview_sha256": preview, "stage_sha256": baseline["stage_archive_sha256"],
+        "contract_sha256": baseline["contract_sha256"], "split_sha256": baseline["split_sha256"],
+        "settings": TRANSLATION_SETTINGS.copy(), "approval_ref": note,
+    }
+    if json_bytes(approval) != json_bytes(expected):
+        raise ValueError("Translation approval differs from the registered settings or frozen identities")
+    return expected
+
+
+def require_t4(runtime):
+    if runtime.get("device") != "/GPU:0" or runtime.get("accelerator") not in ("Tesla T4", "NVIDIA T4", "T4"):
+        raise ValueError("Phase 8 experiments require the hosted Colab T4 GPU")
+
+
+def build_experiment_model(baseline, spec):
+    """Build from scratch, replacing the baseline's Flatten only for GAP."""
+    baseline_model = build_model(baseline)
+    if experiment_spec(spec)["experiment_id"] == TRANSLATION_ID:
+        return baseline_model
+
+    def clone_layer(layer):
+        if isinstance(layer, tf.keras.layers.Flatten):
+            return tf.keras.layers.GlobalAveragePooling2D(
+                data_format="channels_last", name="global_average", dtype="float32",
+            )
+        return layer.__class__.from_config(layer.get_config())
+
+    model = tf.keras.models.clone_model(baseline_model, clone_function=clone_layer)
+    if model.count_params() != GAP_PARAMETERS:
+        raise ValueError("GAP parameter count differs from its registered architecture")
+    return model

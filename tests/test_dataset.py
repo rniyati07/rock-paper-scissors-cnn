@@ -1,14 +1,19 @@
 import csv
 import io
 import json
+from pathlib import Path
 import stat
+from tempfile import TemporaryDirectory
 import warnings
 from zipfile import ZipFile, ZipInfo
 
+import numpy as np
 from PIL import Image
 import pytest
 
-from src.rps.dataset import prepare_dataset
+from src.rps import data_staging, eda
+from src.rps.artifacts import CLASSES, CURATION, PREPROCESSING, digest, filesystem_path, sha256_file
+from src.rps.dataset import ImageRow, prepare_dataset, write_csv
 
 
 def png(color, *, compression=6, mode="RGB", size=(300, 200)):
@@ -169,3 +174,256 @@ def test_missing_source_produces_no_outputs(tmp_path):
     with pytest.raises(FileNotFoundError):
         prepare_dataset(tmp_path / "missing.zip", root)
     assert not root.exists()
+
+
+def test_seeded_gallery_ignores_inventory_order():
+    rows = [ImageRow("release", str(i), f"rock/{i}.png", 0, label="rock") for i in range(8)]
+    first = eda.sample_class_rows(rows, 3, 42)
+    assert first == eda.sample_class_rows(list(reversed(rows)), 3, 42)
+    assert len({row.image_id for row in first["rock"]}) == 3
+
+
+def test_dhash_and_pair_distances_include_cross_label_candidates():
+    gradient = np.tile(np.arange(9, dtype=np.uint8), (8, 1))
+    assert eda.difference_hash(Image.fromarray(gradient)) == 2**64 - 1
+    assert eda.difference_hash(Image.fromarray(gradient[:, ::-1])) == 0
+    counts, pairs = eda.screen_hashes({"c": 7, "a": 0, "b": 1}, 2)
+    assert counts[1:4] == [1, 1, 1]
+    assert pairs == [("a", "b", 1), ("b", "c", 2)]
+
+
+def test_image_stats_use_unique_border_pixels_and_rgb(tmp_path):
+    pixels = np.zeros((4, 6, 3), dtype=np.uint8)
+    pixels[:, :, 1] = 80
+    pixels[1:-1, 1:-1, 1] = 0
+    path = tmp_path / "image.png"
+    Image.fromarray(pixels).save(path)
+    result = eda.measure_image(path, 1)
+    assert result["rgb_histograms"][1, 80] == 16
+    assert result["rgb_histograms"][1, 0] == 8
+    assert result["border_mean_rgb"] == [0, 80, 0]
+    assert result["border_green_share"] == 1
+    assert result["brightness"] == pytest.approx(80 * 0.7152 * 16 / 24)
+
+
+def test_relationships_through_excluded_copy_and_quarantine_are_transitive():
+    rows = [
+        ImageRow("release", "a", "rock/a.png", 0, source_label="rock", disposition="eligible"),
+        ImageRow("release", "copy", "nested/a.png", 0, representative_id="a", disposition="excluded"),
+        ImageRow("release", "b", "paper/b.png", 0, source_label="paper", disposition="eligible"),
+        ImageRow("release", "c", "rock/c.png", 0, source_label="rock", disposition="eligible"),
+    ]
+    groups = eda.connected_groups(rows, [("copy", "b")])
+    assert groups["a"] == groups["copy"] == groups["b"]
+    assert groups["c"] != groups["a"]
+    assert groups == eda.connected_groups(rows[::-1], [("b", "copy")])
+    with pytest.raises(ValueError, match="Unknown image"):
+        eda.connected_groups(rows, [("copy", "missing")])
+
+
+def test_review_records_preserve_decisions_and_require_attribution(tmp_path):
+    path = tmp_path / "reviews.csv"
+    cases = [{"case_id": "a-b", "distance": "2"}]
+    records = eda.sync_reviews(path, cases, {"distinct", "confirmed"})
+    assert not records[0]["decision"]
+    records[0].update(decision="distinct", reviewer="Reviewer", rationale="Different fingers")
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=records[0])
+        writer.writeheader()
+        writer.writerows(records)
+    assert eda.sync_reviews(path, cases, {"distinct", "confirmed"}) == records
+    with pytest.raises(ValueError, match="changed"):
+        eda.sync_reviews(path, [{"case_id": "a-b", "distance": "3"}], {"distinct", "confirmed"})
+    path.write_text(path.read_text().replace("Reviewer,", ","), encoding="utf-8")
+    with pytest.raises(ValueError, match="reviewer"):
+        eda.sync_reviews(path, cases, {"distinct", "confirmed"})
+
+
+def test_confirmed_component_with_corrected_conflict_is_quarantined(tmp_path):
+    rows = [
+        ImageRow("release", key, f"rock/{key}.png", 0, source_label="rock", label="rock",
+                         representative_id=representative, disposition=state)
+        for key, representative, state in [("a", "a", "eligible"), ("copy", "a", "excluded"),
+                                           ("b", "b", "eligible"), ("c", "c", "eligible")]
+    ]
+    pairs = [
+        {"left": left, "right": right, "left_label": "rock", "right_label": "rock", "decision": "confirmed"}
+        for left, right in [("copy", "b"), ("b", "c")]
+    ]
+    correction = {"case_id": "I001", "image_id": "c", "decision": "correct_paper"}
+    result = eda.build_group_evidence(rows, [correction], pairs, tmp_path)
+    assert result["by_disposition"] == {"pending": 3, "excluded": 1}
+    assert result["components"] == 1
+    assert not result["review_complete"]
+    assert (tmp_path / result["review_snapshot"]).is_file()
+
+
+def test_trusted_session_can_include_distinct_gestures(tmp_path):
+    rows = [ImageRow("release", label, f"{label}/a.png", 0, source_label=label, label=label,
+                             disposition="eligible") for label in ("paper", "rock")]
+    result = eda.build_group_evidence(rows, [], [], tmp_path, [("paper", "rock")])
+    assert result["review_complete"]
+    assert result["by_disposition"] == {"eligible": 2}
+    assert result["eligible_component_sizes"] == {2: 1}
+
+
+def test_conservative_policy_preserves_unreviewed_evidence_and_restores_distinct_pair(tmp_path):
+    rows = [
+        ImageRow("release", key, f"{label}/{key}.png", 0, source_label=label, label=label,
+                         representative_id=key, disposition="eligible", file_sha256=key)
+        for key, label in (("a", "rock"), ("b", "rock"), ("c", "paper"))
+    ]
+    images = [{"case_id": "I001", "image_id": "a", "decision": ""}]
+    pairs = [
+        {"case_id": "P001", "left": "a", "right": "b", "left_label": "rock", "right_label": "rock", "decision": ""},
+        {"case_id": "P002", "left": "a", "right": "c", "left_label": "rock", "right_label": "paper", "decision": ""},
+    ]
+    policy = {"mode": "conservative", "approved_by": "Project owner"}
+    pending = eda.build_group_evidence(rows, images, pairs, tmp_path, review_policy=policy)
+    assert not pending["review_complete"]
+    assert pending["by_disposition"]["pending"] == 3  # Quarantine propagates through the conservative link.
+    assert "inventory_file" not in pending
+    pairs[1]["decision"] = "distinct"
+    final = eda.build_group_evidence(rows, images, pairs, tmp_path, review_policy=policy)
+    assert final["review_complete"]
+    assert final["eligible_component_sizes"] == {1: 1, 2: 1}
+    snapshot = json.loads((tmp_path / final["review_snapshot"]).read_text(encoding="utf-8"))
+    assert snapshot["pair_reviews"][0]["decision"] == ""
+    assert snapshot["policy_links"] == [{"case_id": "P001", "left": "a", "right": "b"}]
+    assert snapshot["retained_by_policy_case_ids"] == ["I001"]
+    with (tmp_path / final["inventory_file"]).open(newline="", encoding="utf-8") as handle:
+        inventory = {row["image_id"]: row for row in csv.DictReader(handle)}
+    assert inventory["a"]["file_sha256"] == "a"
+    assert inventory["a"]["group_id"] == inventory["b"]["group_id"]
+    assert inventory["c"]["label"] == "paper"
+
+
+@pytest.fixture
+def release(tmp_path):
+    config = {"dataset_id": digest("release".encode()), "inventory_version": digest("review".encode()), "seed": 42}
+    version = config["inventory_version"]
+    source = tmp_path / CURATION / "approved_v1"
+    inventory, groups = [], []
+    for label in CLASSES:
+        for i in range(21):
+            image_id = f"{label}-{i}"
+            excluded = i == 20
+            row = dict(image_id=image_id, label=label, group_id=f"group-{i}",
+                       disposition="excluded" if excluded else "eligible")
+            groups.append(row)
+            inventory.append(row | dict(
+                dataset_id=config["dataset_id"], inventory_version=version,
+                reason_code="reviewed_copy" if excluded else "", relative_path=f"{label}/{i}.png",
+                file_sha256=digest(image_id.encode()), pixel_sha256=digest(f"pixels-{image_id}".encode()),
+            ))
+    for name, records in (("inventory", inventory), ("groups", groups)):
+        path = source / f"{name}.csv"
+        write_csv(path, list(reversed(records)), list(records[0]))
+        config[f"{name}_sha256"] = sha256_file(path)
+    return tmp_path, config
+
+
+def test_regenerate_review_and_freeze(release):
+    root, config = release
+    candidate = data_staging.grouped_split(root, config, "split")
+    path = filesystem_path(candidate["manifest"])
+    original = path.read_bytes()
+    repeated = data_staging.grouped_split(root, config, "split", regenerate=True)
+    assert candidate == repeated
+    assert original == path.read_bytes()
+    assert candidate["counts"] == {"train": 42, "validation": 9, "test": 9}
+    assert all(min(classes.values()) > 0 for classes in candidate["per_class"].values())
+    assert all(n == 0 for n in candidate["cross_split_overlap"].values())
+    with pytest.raises(ValueError, match="audit evidence"):
+        data_staging.grouped_split(root, config, "freeze", candidate["sha256"])
+    data_staging.grouped_split(root, config, "audit")
+    with pytest.raises(ValueError, match="frozen identity"):
+        data_staging.grouped_split(root, config, "frozen")
+    with pytest.raises(ValueError, match="Reviewed manifest"):
+        data_staging.grouped_split(root, config, "freeze", "unreviewed")
+    for _ in range(2):
+        assert data_staging.grouped_split(root, config, "freeze", candidate["sha256"]) == candidate
+    assert data_staging.grouped_split(root, config, "frozen") == candidate
+    evidence = root / PREPROCESSING
+    filesystem_path(evidence / "frozen_split.json").write_text("{}")
+    with pytest.raises(ValueError, match="frozen identity"):
+        data_staging.grouped_split(root, config, "frozen")
+
+
+@pytest.mark.parametrize("edit, message", [
+    ("group", "Cross-split overlap in group_id"),
+    ("source", "approved source"),
+    ("duplicate", "Duplicate"),
+    ("missing", "Missing eligible images"),
+])
+def test_audit_rejects_injected_conflict(release, edit, message):
+    root, config = release
+    candidate = data_staging.grouped_split(root, config, "split")
+    path = filesystem_path(candidate["manifest"])
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if edit == "group":
+        rows[0]["split"] = next(name for name in data_staging.SPLIT_PERCENT if name != rows[0]["split"])
+    elif edit == "source":
+        rows[0]["label"] = "unreviewed"
+    elif edit == "duplicate":
+        rows.append(rows[0])
+    else:
+        rows.pop()
+    write_csv(path, rows, data_staging.SPLIT_COLUMNS)
+    with pytest.raises(ValueError, match=message):
+        data_staging.grouped_split(root, config, "audit")
+    with pytest.raises(ValueError, match="Existing assignments.csv differs"):
+        data_staging.grouped_split(root, config, "split")
+
+
+@pytest.mark.parametrize("field", ["file_sha256", "pixel_sha256"])
+def test_audit_rejects_hash_crossing_group_boundary(release, field):
+    root, config = release
+    candidate = data_staging.grouped_split(root, config, "split")
+    with filesystem_path(candidate["manifest"]).open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    foreign = next(row for row in rows if row["split"] != rows[0]["split"])
+    foreign[field] = rows[0][field]
+    sources = {row["image_id"]: {key: value for key, value in row.items()
+                                 if key not in ("split", "split_version")} for row in rows}
+    with pytest.raises(ValueError, match=f"Cross-split overlap in {field}"):
+        data_staging._audit_split(rows, sources, candidate["split_version"])
+
+
+def test_frozen_use_rechecks_source_identity(release):
+    root, config = release
+    result = data_staging.grouped_split(root, config, "split")
+    data_staging.grouped_split(root, config, "audit")
+    data_staging.grouped_split(root, config, "freeze", result["sha256"])
+    source = root / CURATION / "approved_v1"
+    filesystem_path(source / "groups.csv").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Source SHA-256 mismatch"):
+        data_staging.grouped_split(root, config, "frozen")
+
+
+def test_whole_groups_take_priority_over_ratio():
+    eligible = {
+        str((label, i)): {"label": label, "group_id": str(i)} for label in CLASSES for i in range(3)
+    }
+    assignments, _ = data_staging._allocate_groups(eligible, 7)
+    assert set(assignments.values()) == set(data_staging.SPLIT_PERCENT)
+    eligible.pop(str(("rock", 0)))
+    with pytest.raises(ValueError, match="Too few independent groups"):
+        data_staging._allocate_groups(eligible, 7)
+
+
+def test_atomic_csv_preserves_original_in_deep_directory(tmp_path):
+    with TemporaryDirectory(dir=filesystem_path(tmp_path)) as temporary:
+        folder = Path(temporary).name
+        deep = tmp_path / folder / ("nested-" * 20) / ("release-" + digest("release".encode()))
+        path = deep / ("inventory-" + digest("review".encode()) + ".csv")
+        assert len(str(path)) >= 260
+        write_csv(path, [{"label": "rock"}], ["label"])
+        assert sha256_file(path) == digest("label\nrock\n".encode())
+
+        with pytest.raises(ValueError, match="fields not in fieldnames"):
+            write_csv(path, [{"label": "paper", "extra": "invalid"}], ["label"])
+
+        assert sha256_file(path) == digest("label\nrock\n".encode())
+        assert list(filesystem_path(deep).iterdir()) == [filesystem_path(path)]
